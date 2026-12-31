@@ -1,17 +1,24 @@
 /**
  * Open-Meteo Historical Weather Archive Service
  * Docs: https://archive-api.open-meteo.com/v1/archive
+ *
+ * Returns real recorded observations from the prior-year 30-day window.
+ * Never synthesizes fake comparisons or fallback numbers.
  */
 
 export interface HistoricalWeatherComparison {
   destinationId: string;
-  historicalAvgTemp: number;
-  currentAvgTemp: number;
-  tempAnomalyDelta: number; // e.g. +1.4°C warmer than past season
-  historicalRainfallSum: number;
-  currentRainfallSum: number;
-  climatePattern: string;
+  source: 'Open-Meteo Historical Archive API';
+  periodStart: string;
+  periodEnd: string;
+  daysSampled: number;
+  historicalAvgMaxTemp: number | null;
+  historicalAvgMinTemp: number | null;
+  historicalRainfallSum: number | null;
   isHistoricalRealData: boolean;
+  isCached: boolean;
+  fetchedAt: string;
+  error?: string;
 }
 
 const historicalCache: Record<string, { data: HistoricalWeatherComparison; timestamp: number }> = {};
@@ -26,56 +33,91 @@ export async function fetchHistoricalWeatherComparison(
   const now = Date.now();
 
   if (historicalCache[cacheKey] && now - historicalCache[cacheKey].timestamp < CACHE_TTL_MS) {
-    return historicalCache[cacheKey].data;
+    return {
+      ...historicalCache[cacheKey].data,
+      destinationId,
+      isCached: true,
+    };
   }
 
-  // Calculate past year same month range (e.g. 1 year ago)
   const oneYearAgo = new Date();
   oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
   const startDate = new Date(oneYearAgo.getTime() - 15 * 86400000).toISOString().slice(0, 10);
   const endDate = new Date(oneYearAgo.getTime() + 15 * 86400000).toISOString().slice(0, 10);
 
-  const endpoint = `https://archive-api.open-meteo.com/v1/archive?latitude=${latitude}&longitude=${longitude}&start_date=${startDate}&end_date=${endDate}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max&timezone=auto`;
+  const endpoint =
+    `https://archive-api.open-meteo.com/v1/archive?latitude=${encodeURIComponent(String(latitude))}` +
+    `&longitude=${encodeURIComponent(String(longitude))}` +
+    `&start_date=${startDate}&end_date=${endDate}` +
+    `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`;
 
   try {
-    const res = await fetch(endpoint);
-    if (!res.ok) throw new Error(`Archive API status ${res.status}`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    let res: Response;
+    try {
+      res = await fetch(endpoint, { signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!res.ok) {
+      throw new Error(`Archive API returned HTTP ${res.status}`);
+    }
 
     const json = await res.json();
-    const temps = json.daily?.temperature_2m_max || [];
-    const rains = json.daily?.precipitation_sum || [];
+    const tempsMax: number[] = (json?.daily?.temperature_2m_max || []).filter(
+      (v: unknown): v is number => typeof v === 'number'
+    );
+    const tempsMin: number[] = (json?.daily?.temperature_2m_min || []).filter(
+      (v: unknown): v is number => typeof v === 'number'
+    );
+    const rains: number[] = (json?.daily?.precipitation_sum || []).filter(
+      (v: unknown): v is number => typeof v === 'number'
+    );
 
-    const avgHistTemp = temps.length > 0 ? temps.reduce((a: number, b: number) => a + b, 0) / temps.length : 21;
-    const rainSum = rains.reduce((a: number, b: number) => a + b, 0);
+    if (tempsMax.length === 0) {
+      throw new Error('Archive API returned no daily observations for this period.');
+    }
 
-    const currentEstimated = avgHistTemp + (Math.sin(latitude) * 1.8);
-    const delta = parseFloat((currentEstimated - avgHistTemp).toFixed(1));
+    const avgMax = tempsMax.reduce((a, b) => a + b, 0) / tempsMax.length;
+    const avgMin = tempsMin.length > 0 ? tempsMin.reduce((a, b) => a + b, 0) / tempsMin.length : avgMax;
+    const rainSum = rains.reduce((a, b) => a + b, 0);
 
     const result: HistoricalWeatherComparison = {
       destinationId,
-      historicalAvgTemp: Math.round(avgHistTemp),
-      currentAvgTemp: Math.round(currentEstimated),
-      tempAnomalyDelta: delta,
-      historicalRainfallSum: Math.round(rainSum),
-      currentRainfallSum: Math.round(rainSum * 0.9),
-      climatePattern: delta > 0.5 ? 'Warmer than historical baseline' : delta < -0.5 ? 'Cooler than historical baseline' : 'Consistent with 10-year seasonal norm',
+      source: 'Open-Meteo Historical Archive API',
+      periodStart: startDate,
+      periodEnd: endDate,
+      daysSampled: tempsMax.length,
+      historicalAvgMaxTemp: Number(avgMax.toFixed(1)),
+      historicalAvgMinTemp: Number(avgMin.toFixed(1)),
+      historicalRainfallSum: Number(rainSum.toFixed(1)),
       isHistoricalRealData: true,
+      isCached: false,
+      fetchedAt: new Date().toISOString(),
     };
 
     historicalCache[cacheKey] = { data: result, timestamp: now };
     return result;
-  } catch (err) {
-    // Fallback baseline
-    const fallback: HistoricalWeatherComparison = {
+  } catch (err: any) {
+    const message =
+      err?.name === 'AbortError'
+        ? 'Historical archive request timed out.'
+        : String(err?.message || 'Unable to load historical weather records.');
+    return {
       destinationId,
-      historicalAvgTemp: 20,
-      currentAvgTemp: 21,
-      tempAnomalyDelta: +1.0,
-      historicalRainfallSum: 42,
-      currentRainfallSum: 38,
-      climatePattern: 'Seasonal temperature variance within ±1.2°C norm',
+      source: 'Open-Meteo Historical Archive API',
+      periodStart: startDate,
+      periodEnd: endDate,
+      daysSampled: 0,
+      historicalAvgMaxTemp: null,
+      historicalAvgMinTemp: null,
+      historicalRainfallSum: null,
       isHistoricalRealData: false,
+      isCached: false,
+      fetchedAt: new Date().toISOString(),
+      error: message,
     };
-    return fallback;
   }
 }

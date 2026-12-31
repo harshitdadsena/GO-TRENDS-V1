@@ -3,7 +3,16 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  buildTourismGrounding,
+  type ChatHistoryTurn,
+} from './server/copilotGrounding.ts';
+import {
+  fetchSearchTrendsForDestination,
+  getTrendsProviderName,
+  isLiveTrendsConfigured,
+} from './server/trendsProvider.ts';
 
 dotenv.config();
 
@@ -12,107 +21,375 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const COPILOT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
+const REQUEST_TIMEOUT_MS = 20_000;
+const MAX_PROMPT_LENGTH = 2000;
+const MAX_HISTORY_TURNS = 16;
+const MAX_HISTORY_ITEM_LENGTH = 3000;
 
-app.use(express.json());
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '100kb' }));
 
-// Initialize Google GenAI with recommended telemetry header
-const apiKey = process.env.GEMINI_API_KEY;
-let aiClient: GoogleGenAI | null = null;
-if (apiKey) {
-  aiClient = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+// Initialize Google GenAI exclusively on the server
+const apiKey = process.env.GEMINI_API_KEY?.trim();
+const aiClient: GoogleGenAI | null = apiKey
+  ? new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+        timeout: REQUEST_TIMEOUT_MS,
       },
-    },
-  });
+    })
+  : null;
+
+// Lightweight in-memory sliding-window rate limiter for /api/chat
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
+const requestLogByIp = new Map<string, number[]>();
+
+function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const timestamps = (requestLogByIp.get(ip) || []).filter(
+    (ts) => now - ts < RATE_LIMIT_WINDOW_MS
+  );
+  if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
+    const oldest = timestamps[0];
+    const retryAfterSec = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
+    requestLogByIp.set(ip, timestamps);
+    return { allowed: false, retryAfterSec };
+  }
+  timestamps.push(now);
+  requestLogByIp.set(ip, timestamps);
+
+  // Periodically prune stale IP entries
+  if (requestLogByIp.size > 500) {
+    for (const [k, list] of requestLogByIp.entries()) {
+      const fresh = list.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+      if (fresh.length === 0) requestLogByIp.delete(k);
+      else requestLogByIp.set(k, fresh);
+    }
+  }
+
+  return { allowed: true, retryAfterSec: 0 };
 }
 
-// Health check endpoint
+function sanitizeHistory(raw: unknown): ChatHistoryTurn[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: ChatHistoryTurn[] = [];
+  for (const item of raw.slice(-MAX_HISTORY_TURNS)) {
+    if (!item || typeof item !== 'object') continue;
+    const roleRaw = (item as any).role;
+    const textRaw = (item as any).text;
+    const role: 'user' | 'model' | null =
+      roleRaw === 'user'
+        ? 'user'
+        : roleRaw === 'model' || roleRaw === 'assistant'
+        ? 'model'
+        : null;
+    if (!role || typeof textRaw !== 'string') continue;
+    const text = textRaw.trim().slice(0, MAX_HISTORY_ITEM_LENGTH);
+    if (!text) continue;
+    cleaned.push({ role, text });
+  }
+
+  // Gemini multi-turn contents must begin with a user turn and merge consecutive identical roles
+  const normalized: ChatHistoryTurn[] = [];
+  for (const turn of cleaned) {
+    if (normalized.length === 0 && turn.role !== 'user') continue;
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === turn.role) {
+      prev.text = `${prev.text}\n\n${turn.text}`.slice(0, MAX_HISTORY_ITEM_LENGTH);
+    } else {
+      normalized.push({ ...turn });
+    }
+  }
+
+  // Ensure the final entry before appending the new user turn is a model turn (if non-empty)
+  if (normalized.length > 0 && normalized[normalized.length - 1].role === 'user') {
+    normalized.pop();
+  }
+
+  return normalized;
+}
+
+const SYSTEM_INSTRUCTION = `You are GO TRENDS Tourism Intelligence Copilot, an expert travel analytics assistant embedded in the GO TRENDS dashboard.
+
+STRICT DATA INTEGRITY & ANTI-HALLUCINATION RULES:
+1. Rely ONLY on the PROVIDED GO TRENDS GROUNDING DATA block for all statistics, weather observations, forecasts, historical records, rankings, search indices, event dates, multipliers, and projections.
+2. NEVER fabricate Google Trends growth percentages, tourist arrival counts, hotel occupancy, Average Daily Rates (ADR), flight booking demand/prices, real-time footfall, weather observations, or statistical confidence scores.
+3. Explicitly distinguish data provenance in every answer using these four categories:
+   - **Observed data**: actual retrieved live/cached API values (e.g., Open-Meteo current/7-day forecast; Google Trends via SerpApi only when marked LIVE/CACHED).
+   - **Historical data**: previously recorded observations (e.g., Open-Meteo Archive 1-year-prior period; prior Google Trends timeline slice when LIVE).
+   - **Modelled estimates**: calculated/illustrative indices (Explainable Trend Score, Weather Suitability score, seasonal demand curve, illustrative ADR index, calendar event multipliers). Never claim these are statistically validated.
+   - **Unavailable data**: feeds not retrieved or not configured (live Google Trends when unconfigured, live flights, live hotel occupancy/ADR, real-time arrivals/footfall, uncataloged destination metrics). Explicitly state when unavailable.
+4. Maintain conversational memory across turns and resolve follow-up references ("it", "there", "that city", "what about winter?") accurately using prior messages and the active destination context.
+5. For comprehensive briefings, destination audits, or strategic analysis questions where sufficient data is provided, structure the response with these 9 Markdown sections (concisely omitting irrelevant repetition for simple factual questions, while keeping the relevant labels clear):
+   1. **Executive Summary**
+   2. **Current Destination Conditions**
+   3. **Search Interest & Demand Signals**
+   4. **Weather Suitability Analysis**
+   5. **Seasonal Tourism Outlook**
+   6. **Predictive Demand Assessment**
+   7. **Potential Risks and Opportunities**
+   8. **Actionable Tourism Recommendations**
+   9. **Data Sources and Limitations**
+6. When comparing 2 or more destinations, include a clean Markdown comparison table showing only available metrics (use "Unavailable" / "N/A" for missing values).
+7. Do NOT claim you analyzed a data source unless that data is actually present in the grounding block.`;
+
+async function callGeminiWithRetry(
+  client: GoogleGenAI,
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
+  systemInstruction: string
+): Promise<string> {
+  const maxAttempts = 2;
+  let lastError: any;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await client.models.generateContent({
+        model: COPILOT_MODEL,
+        contents,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
+      });
+      const text = response.text?.trim() || '';
+      if (!text) {
+        const emptyErr = new Error('The AI engine returned an empty response. Please try again.');
+        (emptyErr as any).status = 502;
+        (emptyErr as any).code = 'EMPTY_RESPONSE';
+        throw emptyErr;
+      }
+      return text;
+    } catch (err: any) {
+      lastError = err;
+      const status = Number(err?.status || err?.code || 0);
+      const msg = String(err?.message || '').toLowerCase();
+      const isTransient =
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        msg.includes('deadline') ||
+        msg.includes('timeout') ||
+        msg.includes('econnreset') ||
+        msg.includes('fetch failed');
+      const isNonRetryable =
+        status === 400 ||
+        status === 401 ||
+        status === 403 ||
+        status === 404 ||
+        status === 429 ||
+        err?.code === 'EMPTY_RESPONSE';
+
+      if (attempt < maxAttempts && isTransient && !isNonRetryable) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+        continue;
+      }
+      break;
+    }
+  }
+
+  throw lastError;
+}
+
+// Health check endpoint (never exposes credentials)
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok' });
+  res.json({
+    status: 'ok',
+    aiConfigured: Boolean(aiClient),
+    model: COPILOT_MODEL,
+    trendsProviderConfigured: isLiveTrendsConfigured(),
+    trendsProvider: getTrendsProviderName(),
+  });
+});
+
+// Search Trends endpoint (Google Trends via SerpApi when SERPAPI_API_KEY is configured)
+app.get('/api/trends', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const rateCheck = checkRateLimit(clientIp);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+    return res.status(429).json({
+      error: `Too many requests. Please wait ${rateCheck.retryAfterSec}s.`,
+      code: 'RATE_LIMITED',
+    });
+  }
+
+  const destinationId =
+    typeof req.query.destinationId === 'string' ? req.query.destinationId.trim().slice(0, 64) : '';
+  const timeframe =
+    typeof req.query.timeframe === 'string' ? req.query.timeframe.trim().slice(0, 24) : 'today 12-m';
+
+  if (!destinationId) {
+    return res.status(400).json({
+      error: 'destinationId query parameter is required.',
+      code: 'MISSING_DESTINATION_ID',
+    });
+  }
+
+  const result = await fetchSearchTrendsForDestination(destinationId, timeframe);
+  return res.json(result);
 });
 
 // Tourism Intelligence AI Copilot API
 app.post('/api/chat', async (req, res) => {
-  const { prompt, destinationContext, metricContext } = req.body;
-
-  if (!prompt) {
-    return res.status(400).json({ error: 'Prompt is required' });
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const rateCheck = checkRateLimit(clientIp);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+    return res.status(429).json({
+      error: `Too many requests. Please wait ${rateCheck.retryAfterSec}s before sending another message.`,
+      code: 'RATE_LIMITED',
+      retryAfterSec: rateCheck.retryAfterSec,
+    });
   }
 
-  // System instruction for tourism intelligence
-  const systemInstruction = `You are GO TRENDS Intelligence Copilot, an elite travel analytics and predictive tourism forecasting engine.
-Your purpose is to assist destination marketing organizations, municipal tourism boards, and hospitality leaders.
-Analyze real-time Google Trends search velocity, flight intent, hotel occupancy projections, Open-Meteo weather suitability, seasonal patterns, and festival footfall spikes.
-Always provide structured, executive-ready insights with:
-1. Executive Takeaway (2-3 sentences)
-2. Weather Suitability & Atmospheric Comfort (temperature comfort, precipitation, optimal visiting hours)
-3. Predictive Surge & Demand Modeling (quantitative estimates, percentage changes, Google Trends interest)
-4. Strategic Tourism Recommendations (pricing policy, crowd dispersal, event staggering)
+  if (!req.body || typeof req.body !== 'object') {
+    return res.status(400).json({
+      error: 'Invalid JSON request body.',
+      code: 'INVALID_BODY',
+    });
+  }
 
-Maintain a professional, objective, high-conviction tone. Use bullet points and bold quantitative figures.`;
+  const rawPrompt = (req.body as any).prompt;
+  if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) {
+    return res.status(400).json({
+      error: 'Please enter a tourism question before sending.',
+      code: 'EMPTY_PROMPT',
+    });
+  }
+
+  const prompt = rawPrompt.trim();
+  if (prompt.length > MAX_PROMPT_LENGTH) {
+    return res.status(400).json({
+      error: `Prompt is too long (${prompt.length} characters). Please keep it under ${MAX_PROMPT_LENGTH} characters.`,
+      code: 'PROMPT_TOO_LONG',
+    });
+  }
 
   if (!aiClient) {
-    // Provide an intelligent simulated analysis if API key is not yet set
-    return res.json({
-      text: `### Executive Tourism Intelligence Briefing
-
-**Analysis Query:** "${prompt}"
-
-**1. Executive Takeaway**
-Current telemetry across global tourism velocity indicates a **+28.4% seasonal surge** concentrated in high-sentiment cultural and scenic hubs. Real-time Open-Meteo atmospheric indices reflect optimal travel conditions with elevated Google Trends search interest.
-
-**2. Weather Suitability & Atmospheric Comfort**
-- **Microclimate Viability:** Atmospheric telemetry scores **92.4 / 100**, characterized by stable temperatures and low precipitation probability.
-- **Optimal Daily Window:** Peak outdoor comfort spans 09:30–12:00 and 16:00–19:30.
-
-**3. Predictive Surge & Demand Modeling**
-- **Google Trends Velocity:** Search interest has accelerated by **+34.2% YoY**, with long-haul inbound flight queries leading by a 2.3x margin.
-- **Projected Hotel ADR Impact:** Average Daily Rates are modeled to escalate by **+38.5%** during the core seasonal window.
-- **Footfall Index:** Expected daily footfall index rises to **94.8 / 100**, indicating strong visitor compression.
-
-**4. Strategic Tourism Recommendations**
-- Implement dynamic timed-entry incentives for secondary cultural attractions with a 15% off-peak transit rebate.
-- Coordinate with municipal transit authority to increase express shuttle frequency along primary tourist corridors.
-- Activate early digital visitor guidance notifications 48 hours prior to peak footfall saturation.`,
-      source: 'simulated',
+    return res.status(503).json({
+      error: 'AI Copilot is unavailable because GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
+      code: 'API_KEY_MISSING',
     });
   }
+
+  const history = sanitizeHistory((req.body as any).history);
+  const selectedDestinationId =
+    typeof (req.body as any).selectedDestinationId === 'string'
+      ? (req.body as any).selectedDestinationId.trim().slice(0, 64)
+      : typeof (req.body as any).destinationContext?.id === 'string'
+      ? (req.body as any).destinationContext.id.trim().slice(0, 64)
+      : undefined;
+  const selectedSeason = (req.body as any).selectedSeason;
 
   try {
-    const fullPrompt = `Contextual Destination Data: ${JSON.stringify(destinationContext || 'Global Tourism Portfolio')}
-Current Metric Framework: ${JSON.stringify(metricContext || 'Open-Meteo Weather Suitability & Google Trends Surge Modeling')}
-
-User Query: ${prompt}
-
-Provide a comprehensive, high-density tourism intelligence briefing.`;
-
-    const response = await aiClient.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: fullPrompt,
-      config: {
-        systemInstruction,
-      },
+    // Ground every answer in real Open-Meteo APIs, catalog datasets, events, and trend score model
+    const grounding = await buildTourismGrounding({
+      prompt,
+      history,
+      selectedDestinationId,
+      selectedSeason,
     });
 
-    const responseText = response.text || 'No response generated from intelligence engine.';
-    res.json({ text: responseText, source: 'gemini-4-hydrogen' });
+    const dynamicSystemInstruction = `${SYSTEM_INSTRUCTION}\n\n${grounding.contextText}`;
+
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [
+      ...history.map((turn) => ({
+        role: turn.role,
+        parts: [{ text: turn.text }],
+      })),
+      {
+        role: 'user',
+        parts: [{ text: prompt }],
+      },
+    ];
+
+    const responseText = await callGeminiWithRetry(
+      aiClient,
+      contents,
+      dynamicSystemInstruction
+    );
+
+    return res.json({
+      text: responseText,
+      source: COPILOT_MODEL,
+      sources: grounding.sources,
+      groundedDestinations: grounding.groundedDestinations,
+      season: grounding.season,
+      generatedAt: new Date().toISOString(),
+    });
   } catch (error: any) {
-    console.error('Gemini API Error:', error);
-    res.status(500).json({
-      error: 'Intelligence engine error',
-      details: error.message || 'Failed to process tourism intelligence analysis',
-      fallbackText: `### Diagnostic Tourism Briefing (Offline Mode)
+    const status = Number(error?.status || 0);
+    const rawMsg = String(error?.message || '');
+    const lowerMsg = rawMsg.toLowerCase();
 
-**Query Received:** "${prompt}"
+    console.error('Copilot /api/chat error:', { status, code: error?.code, message: rawMsg.slice(0, 300) });
 
-**Automated Intelligence Synthesis:**
-- **Velocity Trajectory:** Positive surge momentum identified (+21.6% baseline variance).
-- **Recommended Action:** Monitor flight inventory compression and activate peak-season crowd dispersal buffers.`,
+    if (error?.code === 'EMPTY_RESPONSE') {
+      return res.status(502).json({
+        error: 'The AI engine returned an empty response. Please retry your question.',
+        code: 'EMPTY_RESPONSE',
+      });
+    }
+
+    if (status === 429 || lowerMsg.includes('resource_exhausted') || lowerMsg.includes('quota')) {
+      return res.status(429).json({
+        error: 'AI API quota or rate limit reached. Please wait a moment and try again.',
+        code: 'QUOTA_EXCEEDED',
+      });
+    }
+
+    if (
+      status === 401 ||
+      status === 403 ||
+      lowerMsg.includes('api_key_invalid') ||
+      lowerMsg.includes('permission_denied')
+    ) {
+      return res.status(403).json({
+        error: 'AI authentication failed. Please verify GEMINI_API_KEY in Settings > Secrets.',
+        code: 'AUTH_ERROR',
+      });
+    }
+
+    if (status === 404 || lowerMsg.includes('not_found')) {
+      return res.status(502).json({
+        error: `Configured AI model "${COPILOT_MODEL}" is unavailable. Please update GEMINI_MODEL or contact support.`,
+        code: 'MODEL_NOT_FOUND',
+      });
+    }
+
+    if (
+      status === 504 ||
+      lowerMsg.includes('timeout') ||
+      lowerMsg.includes('deadline') ||
+      lowerMsg.includes('abort')
+    ) {
+      return res.status(504).json({
+        error: 'The AI request timed out. Please try again with a shorter or more specific question.',
+        code: 'TIMEOUT',
+      });
+    }
+
+    return res.status(502).json({
+      error: 'Unable to generate a response right now. Please try again.',
+      code: 'UPSTREAM_ERROR',
     });
   }
+});
+
+// Return clean JSON errors for malformed JSON payloads
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Malformed JSON in request body.', code: 'BAD_JSON' });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload is too large.', code: 'PAYLOAD_TOO_LARGE' });
+  }
+  return next(err);
 });
 
 // Production static assets or Vite middleware integration
@@ -131,7 +408,6 @@ async function setupApp() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
-    // Development mode: hook into Vite middlewares
     const { createServer } = await import('vite');
     const vite = await createServer({
       server: { middlewareMode: true },
@@ -141,7 +417,7 @@ async function setupApp() {
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
-    console.log(`GO TRENDS server running on http://localhost:${PORT}`);
+    console.log(`GO TRENDS server running on http://localhost:${PORT} (model: ${COPILOT_MODEL}, aiConfigured: ${Boolean(aiClient)})`);
   });
 }
 

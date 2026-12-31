@@ -1,5 +1,7 @@
 import React from 'react';
-import { Activity, Users, Plane, Sun, Sparkles, TrendingUp } from 'lucide-react';
+import { Activity, Users, Compass, Sun, Sparkles, TrendingUp } from 'lucide-react';
+import { DESTINATION_CATALOG } from '../services/destinationService';
+import { TOURISM_EVENTS } from '../services/eventService';
 
 interface KpiStripProps {
   onOpenWeather: () => void;
@@ -7,111 +9,127 @@ interface KpiStripProps {
 }
 
 export const KpiStrip: React.FC<KpiStripProps> = ({ onOpenWeather, onOpenCopilot }) => {
+  // Derive all KPI numbers directly from the actual GO TRENDS catalog & events datasets
+  const catalogCount = DESTINATION_CATALOG.length;
+  const trendingCount = DESTINATION_CATALOG.filter((d) => d.isTrending).length;
+  const avgSearchBenchmark = (
+    DESTINATION_CATALOG.reduce((sum, d) => sum + d.searchInterestIndex, 0) / catalogCount
+  ).toFixed(1);
+  const avgPeakFit = (
+    DESTINATION_CATALOG.reduce((sum, d) => sum + d.seasonalSuitability[d.bestSeason], 0) / catalogCount
+  ).toFixed(1);
+  const maxEventSurgePct = Math.max(
+    ...TOURISM_EVENTS.map((e) => Math.round((e.surgeMultiplier - 1) * 100))
+  );
+  const topEvent = TOURISM_EVENTS.reduce((best, e) =>
+    e.surgeMultiplier > best.surgeMultiplier ? e : best
+  );
+
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-      {/* KPI 1: Velocity Index */}
+      {/* KPI 1: Tracked Hubs */}
       <div className="p-4 rounded-xl plum-card plum-card-hover transition-all">
         <div className="flex items-center justify-between text-[#8E87A2] text-xs mb-2">
-          <span>Global Tourism Velocity</span>
+          <span>Tracked Catalog Hubs</span>
           <div className="w-6 h-6 rounded-md bg-[#7655B8]/25 flex items-center justify-center text-[#B69AE8]">
-            <Activity className="w-3.5 h-3.5" />
+            <Compass className="w-3.5 h-3.5" />
           </div>
         </div>
         <div className="flex items-baseline gap-2">
           <span className="text-2xl font-bold font-mono tracking-tight text-[#F3F1FA]">
-            +24.8%
+            {catalogCount}
           </span>
           <span className="text-xs font-mono font-bold text-[#C7F36B] flex items-center gap-0.5">
             <TrendingUp className="w-3 h-3" />
-            YoY
+            {trendingCount} trending
           </span>
         </div>
         <p className="text-[11px] text-[#8E87A2] mt-1.5 truncate">
-          +4.2% vs previous quarter baseline
+          GO TRENDS destination catalog
         </p>
       </div>
 
-      {/* KPI 2: Predicted Peak Surge */}
+      {/* KPI 2: Catalog Events Tracked */}
       <div className="p-4 rounded-xl plum-card plum-card-hover transition-all">
         <div className="flex items-center justify-between text-[#8E87A2] text-xs mb-2">
-          <span>Predicted Peak Surge</span>
+          <span>Calendar Events</span>
           <div className="w-6 h-6 rounded-md bg-[#C7F36B]/15 flex items-center justify-center text-[#C7F36B]">
             <Users className="w-3.5 h-3.5" />
           </div>
         </div>
         <div className="flex items-baseline gap-2">
           <span className="text-2xl font-bold font-mono tracking-tight text-[#C7F36B]">
-            1.84M
+            {TOURISM_EVENTS.length}
           </span>
-          <span className="text-xs text-[#BCB5CE]">travelers</span>
+          <span className="text-xs text-[#BCB5CE]">scheduled</span>
         </div>
         <p className="text-[11px] text-[#8E87A2] mt-1.5 truncate">
-          July - August global peak window
+          Catalog festival dataset
         </p>
       </div>
 
-      {/* KPI 3: Flight Sentiment Score */}
+      {/* KPI 3: Avg Catalog Search Benchmark */}
       <div className="p-4 rounded-xl plum-card plum-card-hover transition-all">
         <div className="flex items-center justify-between text-[#8E87A2] text-xs mb-2">
-          <span>Flight & Search Intent</span>
+          <span>Avg Search Benchmark</span>
           <div className="w-6 h-6 rounded-md bg-[#7655B8]/25 flex items-center justify-center text-[#B69AE8]">
-            <Plane className="w-3.5 h-3.5" />
+            <Activity className="w-3.5 h-3.5" />
           </div>
         </div>
         <div className="flex items-baseline gap-2">
           <span className="text-2xl font-bold font-mono tracking-tight text-[#F3F1FA]">
-            89.4
+            {avgSearchBenchmark}
           </span>
           <span className="text-xs text-[#8E87A2]">/ 100</span>
         </div>
         <p className="text-[11px] text-[#8E87A2] mt-1.5 truncate">
-          +6.8 pts purchase commitment YoY
+          Static catalog index (not live)
         </p>
       </div>
 
-      {/* KPI 4: Weather Suitability Index (Replaces removed Anomaly KPI) */}
+      {/* KPI 4: Avg Peak Seasonal Fit */}
       <div
         onClick={onOpenWeather}
         className="p-4 rounded-xl plum-card plum-card-hover transition-all cursor-pointer group"
       >
         <div className="flex items-center justify-between text-[#8E87A2] text-xs mb-2">
-          <span>Weather Suitability Index</span>
+          <span>Avg Peak-Season Fit</span>
           <div className="w-6 h-6 rounded-md bg-[#C7F36B]/15 flex items-center justify-center text-[#C7F36B] group-hover:scale-110 transition-transform">
             <Sun className="w-3.5 h-3.5" />
           </div>
         </div>
         <div className="flex items-baseline gap-2">
           <span className="text-2xl font-bold font-mono tracking-tight text-[#C7F36B]">
-            91.8%
+            {avgPeakFit}%
           </span>
-          <span className="text-xs text-[#BCB5CE]">Optimal</span>
+          <span className="text-xs text-[#BCB5CE]">catalog</span>
         </div>
         <p className="text-[11px] text-[#8E87A2] mt-1.5 flex items-center justify-between">
-          <span>Open-Meteo live climate rating</span>
+          <span>Open live Open-Meteo view</span>
           <span className="text-[#B69AE8] group-hover:underline">Explore ·</span>
         </p>
       </div>
 
-      {/* KPI 5: Festival Impact Multiplier */}
+      {/* KPI 5: Peak Event Multiplier */}
       <div
-        onClick={() => onOpenCopilot('Simulate cultural festival surge multipliers across global hubs for the upcoming season.')}
+        onClick={() => onOpenCopilot('Analyze all tracked festivals in the GO TRENDS events calendar and rank their modelled surge multipliers.')}
         className="p-4 rounded-xl plum-card plum-card-hover transition-all cursor-pointer group"
       >
         <div className="flex items-center justify-between text-[#8E87A2] text-xs mb-2">
-          <span>Festival Impact Factor</span>
+          <span>Top Event Multiplier</span>
           <div className="w-6 h-6 rounded-md bg-[#7655B8]/25 flex items-center justify-center text-[#C7F36B] group-hover:scale-110 transition-transform">
             <Sparkles className="w-3.5 h-3.5" />
           </div>
         </div>
         <div className="flex items-baseline gap-2">
           <span className="text-2xl font-bold font-mono tracking-tight text-[#C7F36B]">
-            +46.2%
+            +{maxEventSurgePct}%
           </span>
-          <span className="text-xs text-[#BCB5CE]">bump</span>
+          <span className="text-xs text-[#BCB5CE]">est.</span>
         </div>
-        <p className="text-[11px] text-[#8E87A2] mt-1.5 flex items-center justify-between">
-          <span>Top Tier-1 cultural events</span>
-          <span className="text-[#C7F36B] group-hover:underline">Simulate ·</span>
+        <p className="text-[11px] text-[#8E87A2] mt-1.5 flex items-center justify-between gap-2">
+          <span className="truncate">{topEvent.destinationName} ({topEvent.startDate})</span>
+          <span className="text-[#C7F36B] group-hover:underline shrink-0">Analyze ·</span>
         </p>
       </div>
     </div>

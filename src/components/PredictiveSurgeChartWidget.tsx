@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { DestinationEntity, TourismSeason } from '../services/destinationService';
-import { Activity, TrendingUp, Sparkles, Info, Sun, Plane, DollarSign, Users } from 'lucide-react';
+import { Activity, Info, ChevronDown, ChevronUp } from 'lucide-react';
 
 interface PredictiveSurgeChartWidgetProps {
   selectedDestination: DestinationEntity;
@@ -10,6 +10,17 @@ interface PredictiveSurgeChartWidgetProps {
 
 type MetricMode = 'visitorVolume' | 'flightIntent' | 'hotelRate' | 'weatherSuitability';
 
+interface LiveTrendsSnapshot {
+  status: 'live' | 'cached' | 'unavailable' | 'error';
+  provider: string;
+  isLiveData: boolean;
+  currentScore: number | null;
+  historicalAverage: number | null;
+  changePercent: number | null;
+  retrievedAt: string;
+  reason?: string;
+}
+
 export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProps> = ({
   selectedDestination,
   selectedSeason,
@@ -18,22 +29,44 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
   const [metricMode, setMetricMode] = useState<MetricMode>('visitorVolume');
   const [activeMonthIndex, setActiveMonthIndex] = useState<number | null>(4);
   const [timeframe, setTimeframe] = useState<'12m' | '6m'>('12m');
+  const [showMethodology, setShowMethodology] = useState<boolean>(false);
+  const [liveTrends, setLiveTrends] = useState<LiveTrendsSnapshot | null>(null);
+
+  // Fetch optional live Google Trends data from backend /api/trends
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/trends?destinationId=${encodeURIComponent(selectedDestination.id)}&timeframe=today+12-m`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setLiveTrends(data);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveTrends(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDestination.id]);
 
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-  // Generate realistic historical baseline and predictive curve based on destination characteristics
+  // Illustrative modelled seasonal curves derived strictly from catalog attributes (NOT observed arrivals or live pricing)
   const monthlyData = useMemo(() => {
     const baseRank = selectedDestination.rank;
     const peakSeason = selectedDestination.bestSeason;
+    const uplift = selectedDestination.isTrending ? 0.32 : 0.18;
+    const searchBase =
+      liveTrends?.isLiveData && liveTrends.currentScore !== null
+        ? liveTrends.currentScore
+        : selectedDestination.searchInterestIndex;
 
     return months.map((month, i) => {
-      // Seasonal multiplier
       let seasonMult = 1.0;
       if (
-        (peakSeason === 'Spring' && (i >= 2 && i <= 4)) ||
-        (peakSeason === 'Summer' && (i >= 5 && i <= 7)) ||
-        (peakSeason === 'Monsoon' && (i >= 6 && i <= 8)) ||
-        (peakSeason === 'Autumn' && (i >= 8 && i <= 10)) ||
+        (peakSeason === 'Spring' && i >= 2 && i <= 4) ||
+        (peakSeason === 'Summer' && i >= 5 && i <= 7) ||
+        (peakSeason === 'Monsoon' && i >= 6 && i <= 8) ||
+        (peakSeason === 'Autumn' && i >= 8 && i <= 10) ||
         (peakSeason === 'Winter' && (i === 11 || i <= 1))
       ) {
         seasonMult = 1.48;
@@ -42,10 +75,13 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
       }
 
       const historical = Math.round((70 + (12 - baseRank) * 2.5) * seasonMult);
-      const predicted = Math.round(historical * (1 + (selectedDestination.isTrending ? 0.32 : 0.18)));
-      const flightIntent = Math.min(100, Math.round(selectedDestination.searchInterestIndex * (seasonMult > 1.2 ? 1.05 : 0.85)));
+      const predicted = Math.round(historical * (1 + uplift));
+      const flightIntent = Math.min(100, Math.round(searchBase * (seasonMult > 1.2 ? 1.05 : 0.85)));
       const hotelRate = Math.round(160 + historical * 1.8);
-      const weatherSuitability = Math.min(99, Math.round(selectedDestination.seasonalSuitability[selectedSeason] * (seasonMult > 1.2 ? 1.02 : 0.92)));
+      const weatherSuitability = Math.min(
+        99,
+        Math.round(selectedDestination.seasonalSuitability[selectedSeason] * (seasonMult > 1.2 ? 1.02 : 0.92))
+      );
 
       return {
         month,
@@ -56,14 +92,13 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
         weatherSuitability,
       };
     });
-  }, [selectedDestination, selectedSeason]);
+  }, [selectedDestination, selectedSeason, liveTrends]);
 
   const trends = useMemo(() => {
     if (timeframe === '6m') return monthlyData.slice(2, 8);
     return monthlyData;
   }, [monthlyData, timeframe]);
 
-  // Max value calculation
   const { maxVal, getYHistorical, getYPredicted } = useMemo(() => {
     let max = 100;
     if (metricMode === 'visitorVolume') {
@@ -74,14 +109,14 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
       max = 100;
     }
 
-    const getH = (t: typeof trends[0]) => {
+    const getH = (t: (typeof trends)[0]) => {
       if (metricMode === 'visitorVolume') return t.historical;
       if (metricMode === 'flightIntent') return Math.max(10, t.flightIntent - 15);
       if (metricMode === 'hotelRate') return t.hotelRate * 0.8;
       return Math.max(10, t.weatherSuitability - 10);
     };
 
-    const getP = (t: typeof trends[0]) => {
+    const getP = (t: (typeof trends)[0]) => {
       if (metricMode === 'visitorVolume') return t.predicted;
       if (metricMode === 'flightIntent') return t.flightIntent;
       if (metricMode === 'hotelRate') return t.hotelRate;
@@ -91,7 +126,6 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
     return { maxVal: max, getYHistorical: getH, getYPredicted: getP };
   }, [trends, metricMode]);
 
-  // Coordinates math
   const svgWidth = 800;
   const svgHeight = 260;
   const paddingLeft = 45;
@@ -143,9 +177,16 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
     return `${predictedPath} L ${lastX} ${bottomY} L ${firstX} ${bottomY} Z`;
   }, [predictedPath, points, chartH]);
 
-  const activeTrend = activeMonthIndex !== null && points[activeMonthIndex]
-    ? points[activeMonthIndex]
-    : points[Math.min(3, points.length - 1)];
+  const activeTrend =
+    activeMonthIndex !== null && points[activeMonthIndex]
+      ? points[activeMonthIndex]
+      : points[Math.min(3, points.length - 1)];
+
+  const unitLabel = metricMode === 'hotelRate' ? 'idx' : 'pts';
+  const upliftPct =
+    ((getYPredicted(activeTrend.trend) - getYHistorical(activeTrend.trend)) /
+      getYHistorical(activeTrend.trend)) *
+    100;
 
   return (
     <div className="rounded-2xl plum-card p-6 shadow-xl flex flex-col">
@@ -156,14 +197,19 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
             <Activity className="w-4 h-4" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm font-semibold tracking-tight text-[#F3F1FA]">
-                Predictive Tourism Trends & Surge Modeling
+                Predictive Tourism Model (Illustrative Indices)
               </h2>
               <span className="text-xs text-[#B69AE8]">· {selectedDestination.name}</span>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#7655B8]/25 text-[#B69AE8] border border-[#B69AE8]/30">
+                MODELLED
+              </span>
             </div>
             <p className="text-xs text-[#8E87A2]">
-              Historical tourism volume vs AI surge projections & seasonal weather suitability
+              {liveTrends?.isLiveData
+                ? `Search curve anchored to live Google Trends (${liveTrends.currentScore}/100, ${liveTrends.status})`
+                : 'Illustrative seasonal demand indices from GO TRENDS catalog — not observed arrivals or live pricing'}
             </p>
           </div>
         </div>
@@ -179,7 +225,7 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
                   : 'text-[#8E87A2] hover:text-[#F3F1FA]'
               }`}
             >
-              Visitor Volume
+              Demand Index
             </button>
             <button
               onClick={() => setMetricMode('flightIntent')}
@@ -189,7 +235,7 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
                   : 'text-[#8E87A2] hover:text-[#F3F1FA]'
               }`}
             >
-              Search Intent
+              Search Index
             </button>
             <button
               onClick={() => setMetricMode('hotelRate')}
@@ -199,7 +245,7 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
                   : 'text-[#8E87A2] hover:text-[#F3F1FA]'
               }`}
             >
-              Hotel ADR ($)
+              ADR Index (Est.)
             </button>
             <button
               onClick={() => setMetricMode('weatherSuitability')}
@@ -209,7 +255,7 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
                   : 'text-[#8E87A2] hover:text-[#F3F1FA]'
               }`}
             >
-              Weather Index
+              Seasonal Fit
             </button>
           </div>
 
@@ -237,27 +283,23 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
       {/* Analytics Summary Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-4 border-b border-[rgba(182,154,232,0.15)] text-xs">
         <div>
-          <span className="text-[#8E87A2]">Historical Baseline</span>
+          <span className="text-[#8E87A2]">Baseline Index (Est.)</span>
           <p className="text-base font-bold font-mono text-[#B69AE8] mt-0.5">
             {getYHistorical(activeTrend.trend).toFixed(0)}
-            <span className="text-xs font-normal text-[#8E87A2] ml-1">
-              {metricMode === 'hotelRate' ? 'USD' : 'pts'}
-            </span>
+            <span className="text-xs font-normal text-[#8E87A2] ml-1">{unitLabel}</span>
           </p>
         </div>
         <div>
-          <span className="text-[#8E87A2]">Predicted Surge Peak</span>
+          <span className="text-[#8E87A2]">Projected Index (Model)</span>
           <p className="text-base font-bold font-mono text-[#C7F36B] mt-0.5">
             {getYPredicted(activeTrend.trend).toFixed(0)}
-            <span className="text-xs font-normal text-[#8E87A2] ml-1">
-              {metricMode === 'hotelRate' ? 'USD' : 'pts'}
-            </span>
+            <span className="text-xs font-normal text-[#8E87A2] ml-1">{unitLabel}</span>
           </p>
         </div>
         <div>
-          <span className="text-[#8E87A2]">Forward Growth Variance</span>
+          <span className="text-[#8E87A2]">Modelled Uplift</span>
           <p className="text-base font-bold font-mono text-[#C7F36B] mt-0.5">
-            +{(((getYPredicted(activeTrend.trend) - getYHistorical(activeTrend.trend)) / getYHistorical(activeTrend.trend)) * 100).toFixed(1)}%
+            +{upliftPct.toFixed(1)}%
           </p>
         </div>
         <div className="flex items-center justify-between">
@@ -268,7 +310,11 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
             </p>
           </div>
           <button
-            onClick={() => onOpenCopilot(`Simulate monthly tourism surge impact and hotel rate inflation for ${selectedDestination.name} during ${activeTrend.trend.month}.`)}
+            onClick={() =>
+              onOpenCopilot(
+                `Provide an executive tourism briefing for ${selectedDestination.name} covering ${activeTrend.trend.month} seasonality, live weather, search signals, and model limitations.`
+              )
+            }
             className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#7655B8]/30 border border-[#B69AE8]/40 text-[#C7F36B] hover:bg-[#7655B8]/50 transition-colors"
           >
             AI Audit
@@ -295,7 +341,6 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
             </linearGradient>
           </defs>
 
-          {/* Grid lines */}
           {[0, 0.25, 0.5, 0.75, 1].map((ratio, i) => {
             const y = paddingTop + chartH * (1 - ratio);
             const val = (maxVal * ratio).toFixed(0);
@@ -324,10 +369,8 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
             );
           })}
 
-          {/* Area Fill */}
           <path d={predictedArea} fill="url(#predictedLimeArea)" />
 
-          {/* Curves */}
           <path
             d={historicalPath}
             fill="none"
@@ -344,7 +387,6 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
             strokeLinecap="round"
           />
 
-          {/* Interactive Month Columns */}
           {points.map((p) => {
             const isHovered = activeMonthIndex === p.idx;
 
@@ -409,23 +451,46 @@ export const PredictiveSurgeChartWidget: React.FC<PredictiveSurgeChartWidgetProp
           })}
         </svg>
 
-        {/* Legend */}
+        {/* Legend & Methodology Toggle */}
         <div className="flex flex-wrap items-center justify-between gap-4 mt-3 pt-3 border-t border-[rgba(182,154,232,0.15)] text-xs text-[#8E87A2]">
           <div className="flex items-center gap-5">
             <div className="flex items-center gap-2">
               <span className="w-3 h-0.5 bg-[#B69AE8]" />
-              <span className="text-[#F3F1FA]">Historical Baseline</span>
+              <span className="text-[#F3F1FA]">Baseline Index (Illustrative)</span>
             </div>
             <div className="flex items-center gap-2">
               <span className="w-3 h-0.5 bg-[#C7F36B]" />
-              <span className="text-[#C7F36B] font-medium">Predictive Surge Modeling</span>
+              <span className="text-[#C7F36B] font-medium">Projected Index (Model)</span>
             </div>
           </div>
-          <div className="flex items-center gap-2 text-[11px] text-[#8E87A2]">
+          <button
+            onClick={() => setShowMethodology((v) => !v)}
+            className="flex items-center gap-1.5 text-[11px] text-[#B69AE8] hover:text-[#C7F36B] transition-colors"
+          >
             <Info className="w-3.5 h-3.5" />
-            <span>Hover over any month to inspect granular telemetry</span>
-          </div>
+            <span>Methodology &amp; limitations</span>
+            {showMethodology ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+          </button>
         </div>
+
+        {showMethodology && (
+          <div className="mt-3 p-3.5 rounded-xl bg-[#1E162B] border border-[rgba(182,154,232,0.2)] text-[11px] text-[#C7C0DA] space-y-1.5 leading-relaxed">
+            <p>
+              <strong className="text-[#F3F1FA]">Model Methodology (Illustrative Heuristic):</strong>{' '}
+              <code>baseline = (70 + (12 - rank) × 2.5) × seasonMult</code> (1.48 peak season, 1.25 mid-year, 1.0 off-peak);{' '}
+              <code>projected = baseline × {selectedDestination.isTrending ? '1.32' : '1.18'}</code>;{' '}
+              <code>ADR index = 160 + baseline × 1.8</code>.
+            </p>
+            <p>
+              <strong className="text-[#F3F1FA]">Data Provenance &amp; Limitations:</strong> These curves are illustrative modelled indices, not statistically validated arrival forecasts, real hotel ADR pricing, or live flight demand. Live Google Trends status:{' '}
+              <span className="text-[#C7F36B] font-mono">
+                {liveTrends?.isLiveData
+                  ? `${liveTrends.provider} (${liveTrends.status}, ${new Date(liveTrends.retrievedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                  : 'Unavailable (set SERPAPI_API_KEY on server to enable live Google Trends)'}
+              </span>.
+            </p>
+          </div>
+        )}
       </div>
     </div>
   );

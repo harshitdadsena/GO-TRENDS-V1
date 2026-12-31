@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react';
+import React, { useEffect, useRef, useState, useMemo, useId } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
@@ -12,8 +12,10 @@ import {
 import { DestinationWeatherData, fetchOpenMeteoWeather } from '../services/weatherService';
 import { computeExplainableTrendScore } from '../services/trendsService';
 import { TOURISM_EVENTS } from '../services/eventService';
-import { searchDestinationsGeocoding, GeocodingResult } from '../services/geocodingService';
+import { searchDestinationsGeocodingDetailed, GeocodingResult } from '../services/geocodingService';
 import { fetchOverpassTourismPOIs, OverpassPOI, POICategory } from '../services/overpassService';
+import { filterAndRankDestinations } from '../utils/destinationSearch';
+import { HighlightText } from './HighlightText';
 import {
   Compass,
   MapPin,
@@ -41,6 +43,8 @@ import {
   ZoomIn,
   ZoomOut,
   Info,
+  Loader2,
+  AlertCircle,
 } from 'lucide-react';
 
 interface MapLibreMapWidgetProps {
@@ -50,6 +54,7 @@ interface MapLibreMapWidgetProps {
   selectedSeason: TourismSeason;
   onSelectSeason: (season: TourismSeason) => void;
   onOpenCopilot: (prompt?: string) => void;
+  viewKey?: string;
 }
 
 export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
@@ -59,24 +64,42 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   selectedSeason,
   onSelectSeason,
   onOpenCopilot,
+  viewKey,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<maplibregl.Map | null>(null);
   const destinationMarkersRef = useRef<maplibregl.Marker[]>([]);
   const poiMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const geocodedMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const geocodeAbortRef = useRef<AbortController | null>(null);
+  const geocodeRequestIdRef = useRef<number>(0);
+  const suppressNextGeocodeRef = useRef<boolean>(false);
+  const lastFlownDestIdRef = useRef<string>(selectedDestination.id);
+  const searchListboxId = useId();
 
   // State
   const [activeCategory, setActiveCategory] = useState<'All' | DestinationCategory>('All');
   const [viewMode, setViewMode] = useState<'map' | 'list'>('map');
   const [mapDisplayMode, setMapDisplayMode] = useState<'markers' | 'heatmap'>('markers');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const [activeOptionIndex, setActiveOptionIndex] = useState<number>(-1);
   const [geocodingResults, setGeocodingResults] = useState<GeocodingResult[]>([]);
+  const [isGeocoding, setIsGeocoding] = useState<boolean>(false);
+  const [geocodingError, setGeocodingError] = useState<string | null>(null);
+  const [hasSearchedGeocoding, setHasSearchedGeocoding] = useState<boolean>(false);
+  const [geocodeRetryNonce, setGeocodeRetryNonce] = useState<number>(0);
   const [weatherData, setWeatherData] = useState<DestinationWeatherData | null>(null);
   const [showInfoPanel, setShowInfoPanel] = useState<boolean>(true);
   const [nearbyPOIs, setNearbyPOIs] = useState<OverpassPOI[]>([]);
   const [isLoadingPOIs, setIsLoadingPOIs] = useState<boolean>(false);
   const [activePOIFilter, setActivePOIFilter] = useState<'All' | POICategory>('All');
   const [showPOILayer, setShowPOILayer] = useState<boolean>(true);
+
+  const trimmedSearchQuery = searchQuery.trim();
+  const hasSearchQuery = trimmedSearchQuery.length > 0;
 
   // Fetch real Open-Meteo weather when destination changes
   useEffect(() => {
@@ -122,39 +145,135 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     return computeExplainableTrendScore(selectedDestination, selectedSeason, weatherData);
   }, [selectedDestination, selectedSeason, weatherData]);
 
-  // Filter destinations by Category and Search
+  // Consistent catalog search suggestions (independent of category filter so users always find hubs)
+  const catalogSuggestions = useMemo(() => {
+    if (!hasSearchQuery) return [];
+    return filterAndRankDestinations(destinations, searchQuery);
+  }, [destinations, searchQuery, hasSearchQuery]);
+
+  // Filter destinations by Category and Search for map markers & list view
   const filteredDestinations = useMemo(() => {
-    return destinations.filter((dest) => {
-      const matchesCategory =
-        activeCategory === 'All'
-          ? true
-          : activeCategory === 'Trending Destinations'
-          ? dest.isTrending
-          : dest.primaryCategory === activeCategory;
-
-      const matchesSearch =
-        dest.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        dest.state.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        dest.country.toLowerCase().includes(searchQuery.toLowerCase());
-
-      return matchesCategory && matchesSearch;
+    const searchMatched = filterAndRankDestinations(destinations, searchQuery);
+    return searchMatched.filter((dest) => {
+      if (activeCategory === 'All') return true;
+      if (activeCategory === 'Trending Destinations') return dest.isTrending;
+      return dest.primaryCategory === activeCategory;
     });
   }, [destinations, activeCategory, searchQuery]);
 
-  // Debounced geocoding search for global queries
+  // Unified selectable options for keyboard navigation (catalog first, then geocoding)
+  const combinedSearchOptions = useMemo(() => {
+    const items: Array<
+      | { type: 'catalog'; dest: DestinationEntity; key: string }
+      | { type: 'geocoded'; geo: GeocodingResult; key: string }
+    > = [];
+    catalogSuggestions.forEach((dest) => {
+      items.push({ type: 'catalog', dest, key: `cat-${dest.id}` });
+    });
+    geocodingResults.forEach((geo) => {
+      items.push({ type: 'geocoded', geo, key: `geo-${geo.id}` });
+    });
+    return items;
+  }, [catalogSuggestions, geocodingResults]);
+
+  // Reset highlighted option when suggestions change
   useEffect(() => {
-    if (!searchQuery || searchQuery.trim().length < 3) {
-      setGeocodingResults([]);
+    setActiveOptionIndex(combinedSearchOptions.length > 0 && hasSearchQuery ? 0 : -1);
+  }, [combinedSearchOptions, hasSearchQuery]);
+
+  // Close map search dropdown when clicking outside
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (searchContainerRef.current && !searchContainerRef.current.contains(event.target as Node)) {
+        setIsSearchOpen(false);
+        setActiveOptionIndex(-1);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  // Reset independent map search state when switching dashboard views
+  useEffect(() => {
+    geocodeAbortRef.current?.abort();
+    geocodeRequestIdRef.current += 1;
+    suppressNextGeocodeRef.current = false;
+    setSearchQuery('');
+    setIsSearchOpen(false);
+    setActiveOptionIndex(-1);
+    setGeocodingResults([]);
+    setGeocodingError(null);
+    setIsGeocoding(false);
+    setHasSearchedGeocoding(false);
+    geocodedMarkerRef.current?.remove();
+    geocodedMarkerRef.current = null;
+  }, [viewKey]);
+
+  // Sync map camera when selectedDestination changes externally (e.g., Global Search or Festival card)
+  useEffect(() => {
+    if (lastFlownDestIdRef.current === selectedDestination.id) return;
+    lastFlownDestIdRef.current = selectedDestination.id;
+    geocodedMarkerRef.current?.remove();
+    geocodedMarkerRef.current = null;
+    setShowInfoPanel(true);
+    mapInstanceRef.current?.flyTo({
+      center: [selectedDestination.longitude, selectedDestination.latitude],
+      zoom: 7,
+      essential: true,
+      duration: 1200,
+    });
+  }, [selectedDestination]);
+
+  // Debounced, race-safe Open-Meteo geocoding search for global queries
+  useEffect(() => {
+    geocodeAbortRef.current?.abort();
+    const requestId = ++geocodeRequestIdRef.current;
+
+    if (suppressNextGeocodeRef.current) {
+      suppressNextGeocodeRef.current = false;
+      setIsGeocoding(false);
       return;
     }
 
-    const timer = setTimeout(async () => {
-      const results = await searchDestinationsGeocoding(searchQuery);
-      setGeocodingResults(results);
-    }, 350);
+    if (trimmedSearchQuery.length < 2) {
+      setGeocodingResults([]);
+      setGeocodingError(null);
+      setIsGeocoding(false);
+      setHasSearchedGeocoding(false);
+      return;
+    }
 
-    return () => clearTimeout(timer);
-  }, [searchQuery]);
+    setIsGeocoding(true);
+    setGeocodingError(null);
+
+    const controller = new AbortController();
+    geocodeAbortRef.current = controller;
+
+    const timer = setTimeout(async () => {
+      const response = await searchDestinationsGeocodingDetailed(
+        trimmedSearchQuery,
+        controller.signal
+      );
+
+      if (
+        response.aborted ||
+        controller.signal.aborted ||
+        requestId !== geocodeRequestIdRef.current
+      ) {
+        return;
+      }
+
+      setIsGeocoding(false);
+      setHasSearchedGeocoding(true);
+      setGeocodingResults(response.results);
+      setGeocodingError(response.error);
+    }, 300);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmedSearchQuery, geocodeRetryNonce]);
 
   // Initialize MapLibre GL with MapTiler or Dark Matter raster style
   useEffect(() => {
@@ -260,6 +379,8 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     mapInstanceRef.current = map;
 
     return () => {
+      geocodedMarkerRef.current?.remove();
+      geocodedMarkerRef.current = null;
       map.remove();
       mapInstanceRef.current = null;
     };
@@ -338,6 +459,9 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
       `;
 
       el.addEventListener('click', () => {
+        lastFlownDestIdRef.current = dest.id;
+        geocodedMarkerRef.current?.remove();
+        geocodedMarkerRef.current = null;
         onSelectDestination(dest);
         setShowInfoPanel(true);
         map.flyTo({
@@ -431,6 +555,9 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
 
   // Zoom / Fly functions
   const handleFlyTo = (dest: DestinationEntity) => {
+    lastFlownDestIdRef.current = dest.id;
+    geocodedMarkerRef.current?.remove();
+    geocodedMarkerRef.current = null;
     onSelectDestination(dest);
     setShowInfoPanel(true);
     mapInstanceRef.current?.flyTo({
@@ -440,17 +567,148 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     });
   };
 
-  const handleSelectGeocodedLocation = (geo: GeocodingResult) => {
-    mapInstanceRef.current?.flyTo({
-      center: [geo.longitude, geo.latitude],
-      zoom: 8,
-      duration: 1500,
-    });
+  const handleSelectCatalogSuggestion = (dest: DestinationEntity) => {
+    if (
+      activeCategory !== 'All' &&
+      !(activeCategory === 'Trending Destinations' ? dest.isTrending : dest.primaryCategory === activeCategory)
+    ) {
+      setActiveCategory('All');
+    }
+    suppressNextGeocodeRef.current = true;
+    geocodeAbortRef.current?.abort();
+    geocodeRequestIdRef.current += 1;
+    setSearchQuery(dest.name);
     setGeocodingResults([]);
-    setSearchQuery(`${geo.name}, ${geo.country}`);
+    setGeocodingError(null);
+    setIsGeocoding(false);
+    setHasSearchedGeocoding(false);
+    setIsSearchOpen(false);
+    setActiveOptionIndex(-1);
+    searchInputRef.current?.blur();
+    handleFlyTo(dest);
+  };
+
+  const handleSelectGeocodedLocation = (geo: GeocodingResult) => {
+    suppressNextGeocodeRef.current = true;
+    geocodeAbortRef.current?.abort();
+    geocodeRequestIdRef.current += 1;
+    setGeocodingResults([]);
+    setGeocodingError(null);
+    setIsGeocoding(false);
+    setHasSearchedGeocoding(false);
+    setIsSearchOpen(false);
+    setActiveOptionIndex(-1);
+    setSearchQuery(geo.country ? `${geo.name}, ${geo.country}` : geo.name);
+    searchInputRef.current?.blur();
+
+    const map = mapInstanceRef.current;
+    if (map) {
+      geocodedMarkerRef.current?.remove();
+
+      // Build marker & popup using safe DOM APIs (no innerHTML with external geocoding strings)
+      const pinEl = document.createElement('div');
+      pinEl.className = 'w-7 h-7 rounded-full flex items-center justify-center shadow-lg border-2 border-white';
+      pinEl.style.background = '#B69AE8';
+      pinEl.style.color = '#111018';
+      pinEl.style.fontWeight = '800';
+      pinEl.style.fontSize = '12px';
+      pinEl.textContent = '◎';
+
+      const popupContent = document.createElement('div');
+      popupContent.style.fontFamily = 'system-ui, sans-serif';
+      popupContent.style.fontSize = '11px';
+
+      const title = document.createElement('strong');
+      title.style.color = '#F3F1FA';
+      title.style.display = 'block';
+      title.style.fontSize = '12px';
+      title.textContent = geo.name;
+      popupContent.appendChild(title);
+
+      const subtitle = document.createElement('span');
+      subtitle.style.color = '#C7F36B';
+      subtitle.style.display = 'block';
+      subtitle.textContent = [geo.admin1, geo.country].filter(Boolean).join(', ') || 'Global Location';
+      popupContent.appendChild(subtitle);
+
+      const coords = document.createElement('span');
+      coords.style.color = '#8E87A2';
+      coords.style.fontSize = '10px';
+      coords.style.display = 'block';
+      coords.style.marginTop = '3px';
+      coords.textContent = `${geo.latitude.toFixed(3)}°, ${geo.longitude.toFixed(3)}° · Open-Meteo Geocoding`;
+      popupContent.appendChild(coords);
+
+      const popup = new maplibregl.Popup({ offset: 14, closeButton: true }).setDOMContent(popupContent);
+      const marker = new maplibregl.Marker({ element: pinEl })
+        .setLngLat([geo.longitude, geo.latitude])
+        .setPopup(popup)
+        .addTo(map);
+      marker.togglePopup();
+      geocodedMarkerRef.current = marker;
+
+      map.flyTo({
+        center: [geo.longitude, geo.latitude],
+        zoom: 9,
+        essential: true,
+        duration: 1400,
+      });
+    }
+  };
+
+  const handleClearMapSearch = () => {
+    geocodeAbortRef.current?.abort();
+    geocodeRequestIdRef.current += 1;
+    suppressNextGeocodeRef.current = false;
+    setSearchQuery('');
+    setGeocodingResults([]);
+    setGeocodingError(null);
+    setIsGeocoding(false);
+    setHasSearchedGeocoding(false);
+    setIsSearchOpen(false);
+    setActiveOptionIndex(-1);
+    geocodedMarkerRef.current?.remove();
+    geocodedMarkerRef.current = null;
+    searchInputRef.current?.focus();
+  };
+
+  const handleMapSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!isSearchOpen) setIsSearchOpen(true);
+      if (combinedSearchOptions.length > 0) {
+        setActiveOptionIndex((prev) => (prev + 1) % combinedSearchOptions.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!isSearchOpen) setIsSearchOpen(true);
+      if (combinedSearchOptions.length > 0) {
+        setActiveOptionIndex((prev) =>
+          prev <= 0 ? combinedSearchOptions.length - 1 : prev - 1
+        );
+      }
+    } else if (e.key === 'Enter') {
+      if (combinedSearchOptions.length > 0 && (isSearchOpen || hasSearchQuery)) {
+        e.preventDefault();
+        const option =
+          activeOptionIndex >= 0 && combinedSearchOptions[activeOptionIndex]
+            ? combinedSearchOptions[activeOptionIndex]
+            : combinedSearchOptions[0];
+        if (option.type === 'catalog') {
+          handleSelectCatalogSuggestion(option.dest);
+        } else {
+          handleSelectGeocodedLocation(option.geo);
+        }
+      }
+    } else if (e.key === 'Escape') {
+      setIsSearchOpen(false);
+      setActiveOptionIndex(-1);
+    }
   };
 
   const handleResetView = () => {
+    geocodedMarkerRef.current?.remove();
+    geocodedMarkerRef.current = null;
     mapInstanceRef.current?.flyTo({
       center: [selectedDestination.longitude, selectedDestination.latitude],
       zoom: 3.5,
@@ -507,51 +765,211 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
           </div>
         </div>
 
-        {/* Global Destination & Geocoding Search */}
-        <div className="relative min-w-[260px] max-w-sm flex-1">
-          <Search className="w-4 h-4 text-[#B69AE8] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search city, state, or destination..."
-            className="w-full pl-9 pr-8 py-2 text-xs bg-[#2B203D] border border-[rgba(182,154,232,0.25)] focus:border-[#C7F36B] rounded-xl text-[#F3F1FA] placeholder-[#8E87A2] outline-none transition-colors"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => {
-                setSearchQuery('');
-                setGeocodingResults([]);
+        {/* Independent Map Destination & Geocoding Search */}
+        <div
+          ref={searchContainerRef}
+          className="relative w-full md:w-auto md:min-w-[270px] md:max-w-sm md:flex-1"
+        >
+          <div className="relative">
+            <Search
+              className="w-4 h-4 text-[#B69AE8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              role="combobox"
+              aria-label="Search map destinations or global locations"
+              aria-expanded={isSearchOpen && hasSearchQuery}
+              aria-controls={searchListboxId}
+              aria-autocomplete="list"
+              aria-activedescendant={
+                isSearchOpen &&
+                hasSearchQuery &&
+                activeOptionIndex >= 0 &&
+                combinedSearchOptions[activeOptionIndex]
+                  ? `${searchListboxId}-${combinedSearchOptions[activeOptionIndex].key}`
+                  : undefined
+              }
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setIsSearchOpen(true);
               }}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8E87A2] hover:text-[#F3F1FA]"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
+              onFocus={() => {
+                if (hasSearchQuery) setIsSearchOpen(true);
+              }}
+              onKeyDown={handleMapSearchKeyDown}
+              placeholder="Search map hubs or any city..."
+              className="w-full pl-9 pr-14 py-2 text-xs bg-[#2B203D] border border-[rgba(182,154,232,0.25)] focus:border-[#C7F36B] focus:ring-2 focus:ring-[#C7F36B]/20 rounded-xl text-[#F3F1FA] placeholder-[#8E87A2] outline-none transition-colors"
+            />
 
-          {/* Autocomplete Geocoding Dropdown */}
-          {geocodingResults.length > 0 && (
-            <div className="absolute top-full left-0 right-0 mt-1.5 rounded-xl bg-[#251D33] border border-[#B69AE8]/30 shadow-2xl z-30 overflow-hidden divide-y divide-[#3A2E50]">
-              <div className="px-3 py-1.5 text-[10px] text-[#8E87A2] font-mono bg-[#1E1629]">
-                Open-Meteo Global Geocoding Results
-              </div>
-              {geocodingResults.map((geo) => (
+            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+              {isGeocoding && (
+                <Loader2
+                  className="w-3.5 h-3.5 text-[#C7F36B] animate-spin"
+                  aria-label="Searching locations"
+                />
+              )}
+              {hasSearchQuery && (
                 <button
-                  key={geo.id}
-                  onClick={() => handleSelectGeocodedLocation(geo)}
-                  className="w-full px-3 py-2 text-left hover:bg-[#342749] transition-colors flex items-center justify-between text-xs"
+                  type="button"
+                  onClick={handleClearMapSearch}
+                  aria-label="Clear map search"
+                  title="Clear map search"
+                  className="p-0.5 rounded text-[#8E87A2] hover:text-[#F3F1FA] hover:bg-[#3A2E50] transition-colors focus:outline-none focus:ring-1 focus:ring-[#C7F36B]"
                 >
-                  <div>
-                    <span className="font-semibold text-[#F3F1FA]">{geo.name}</span>
-                    <span className="text-[#8E87A2] ml-1.5 text-[11px]">
-                      {geo.admin1 ? `${geo.admin1}, ` : ''}{geo.country}
-                    </span>
-                  </div>
-                  <span className="text-[10px] font-mono text-[#C7F36B]">
-                    {geo.latitude.toFixed(2)}°, {geo.longitude.toFixed(2)}°
-                  </span>
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              ))}
+              )}
+            </div>
+          </div>
+
+          {/* Unified Autocomplete Dropdown: Catalog Destinations + Open-Meteo Geocoding */}
+          {isSearchOpen && hasSearchQuery && (
+            <div
+              id={searchListboxId}
+              role="listbox"
+              aria-label="Map location suggestions"
+              className="absolute top-full left-0 right-0 mt-1.5 rounded-xl bg-[#251D33] border border-[#B69AE8]/30 shadow-2xl z-30 overflow-hidden max-h-80 overflow-y-auto"
+            >
+              {/* Status Header */}
+              <div className="px-3 py-1.5 flex items-center justify-between text-[10px] font-mono bg-[#1E1629] border-b border-[rgba(182,154,232,0.18)] text-[#9A92B0] sticky top-0 z-10">
+                <span aria-live="polite">
+                  {catalogSuggestions.length + geocodingResults.length}{' '}
+                  {catalogSuggestions.length + geocodingResults.length === 1 ? 'result' : 'results'}
+                </span>
+                <span className="hidden sm:inline text-[#7D7593]">↑↓ · Enter · Esc</span>
+              </div>
+
+              {/* Section 1: Tracked Catalog Destinations */}
+              {catalogSuggestions.length > 0 && (
+                <div>
+                  <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[#B69AE8] bg-[#20182E]">
+                    Tracked Destinations ({catalogSuggestions.length})
+                  </div>
+                  <div className="divide-y divide-[#3A2E50]/70">
+                    {catalogSuggestions.map((dest, idx) => {
+                      const isActive = activeOptionIndex === idx;
+                      return (
+                        <button
+                          key={dest.id}
+                          id={`${searchListboxId}-cat-${dest.id}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          onMouseEnter={() => setActiveOptionIndex(idx)}
+                          onClick={() => handleSelectCatalogSuggestion(dest)}
+                          className={`w-full px-3 py-2 text-left transition-colors flex items-center justify-between gap-2 text-xs ${
+                            isActive ? 'bg-[#342749]' : 'hover:bg-[#2F2343]'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <MapPin className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[#C7F36B]" />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[#F3F1FA] truncate">
+                                <HighlightText text={dest.name} query={searchQuery} />
+                              </div>
+                              <div className="text-[11px] text-[#9A92B0] truncate">
+                                <HighlightText text={`${dest.state}, ${dest.country}`} query={searchQuery} />
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-mono text-[#B69AE8] shrink-0">
+                            <HighlightText text={dest.primaryCategory} query={searchQuery} />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Section 2: Open-Meteo Global Geocoding */}
+              {trimmedSearchQuery.length >= 2 && (
+                <div className={catalogSuggestions.length > 0 ? 'border-t border-[rgba(182,154,232,0.2)]' : ''}>
+                  <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[#9A92B0] bg-[#20182E]">
+                    Global Locations (Open-Meteo Geocoding)
+                  </div>
+
+                  {isGeocoding && (
+                    <div className="px-3 py-3 text-xs text-[#BCB5CE] flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 text-[#C7F36B] animate-spin shrink-0" />
+                      <span>Searching global locations...</span>
+                    </div>
+                  )}
+
+                  {!isGeocoding && geocodingError && (
+                    <div className="px-3 py-3 text-xs text-amber-200 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <span className="truncate">{geocodingError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setGeocodeRetryNonce((n) => n + 1)}
+                        className="shrink-0 px-2 py-0.5 rounded bg-[#342749] border border-amber-300/30 text-[11px] font-semibold text-amber-200 hover:border-amber-200 transition-colors"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+
+                  {!isGeocoding && !geocodingError && hasSearchedGeocoding && geocodingResults.length === 0 && (
+                    <div className="px-3 py-3 text-xs text-[#8E87A2]">
+                      No global locations found for &ldquo;{trimmedSearchQuery}&rdquo;.
+                    </div>
+                  )}
+
+                  {!isGeocoding && !geocodingError && geocodingResults.length > 0 && (
+                    <div className="divide-y divide-[#3A2E50]/70">
+                      {geocodingResults.map((geo, gIdx) => {
+                        const optionIdx = catalogSuggestions.length + gIdx;
+                        const isActive = activeOptionIndex === optionIdx;
+                        return (
+                          <button
+                            key={geo.id}
+                            id={`${searchListboxId}-geo-${geo.id}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isActive}
+                            onMouseEnter={() => setActiveOptionIndex(optionIdx)}
+                            onClick={() => handleSelectGeocodedLocation(geo)}
+                            className={`w-full px-3 py-2 text-left transition-colors flex items-center justify-between gap-2 text-xs ${
+                              isActive ? 'bg-[#342749]' : 'hover:bg-[#2F2343]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="font-semibold text-[#F3F1FA]">
+                                <HighlightText text={geo.name} query={searchQuery} />
+                              </span>
+                              <span className="text-[#9A92B0] ml-1.5 text-[11px]">
+                                <HighlightText
+                                  text={`${geo.admin1 ? `${geo.admin1}, ` : ''}${geo.country}`}
+                                  query={searchQuery}
+                                />
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-mono text-[#C7F36B] shrink-0">
+                              {geo.latitude.toFixed(2)}°, {geo.longitude.toFixed(2)}°
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Empty state for 1-character queries with no catalog match */}
+              {catalogSuggestions.length === 0 && trimmedSearchQuery.length < 2 && (
+                <div className="px-4 py-3 text-center text-xs text-[#8E87A2]">
+                  <p className="font-medium text-[#F3F1FA]">No destinations found</p>
+                  <p className="text-[11px] mt-0.5">
+                    Keep typing (2+ characters) to search global locations.
+                  </p>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -732,49 +1150,75 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
           />
         ) : (
           /* List View Mode */
-          <div className="w-full h-full overflow-y-auto p-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 bg-[#1B1527]">
-            {filteredDestinations.map((dest) => {
-              const isSelected = dest.id === selectedDestination.id;
-              const suitability = dest.seasonalSuitability[selectedSeason] || 80;
+          <div className="w-full h-full overflow-y-auto p-6 bg-[#1B1527]">
+            {filteredDestinations.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center px-4">
+                <p className="text-sm font-semibold text-[#F3F1FA]">No destinations found</p>
+                <p className="text-xs text-[#8E87A2] mt-1 max-w-sm">
+                  {hasSearchQuery
+                    ? `No tracked hubs match "${trimmedSearchQuery}" in the selected category.`
+                    : 'No tracked hubs match the selected category.'}
+                </p>
+                {(hasSearchQuery || activeCategory !== 'All') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleClearMapSearch();
+                      setActiveCategory('All');
+                    }}
+                    className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-[#2B203D] border border-[rgba(182,154,232,0.3)] text-[#C7F36B] hover:border-[#C7F36B] transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Reset map filters</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {filteredDestinations.map((dest) => {
+                  const isSelected = dest.id === selectedDestination.id;
+                  const suitability = dest.seasonalSuitability[selectedSeason] || 80;
 
-              return (
-                <div
-                  key={dest.id}
-                  onClick={() => handleFlyTo(dest)}
-                  className={`p-4 rounded-xl plum-card cursor-pointer transition-all ${
-                    isSelected
-                      ? 'border-[#C7F36B] ring-1 ring-[#C7F36B]/50'
-                      : 'hover:border-[#B69AE8]/50'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2 mb-2">
-                    <div>
-                      <h4 className="text-sm font-bold text-[#F3F1FA]">{dest.name}</h4>
-                      <p className="text-xs text-[#8E87A2]">{dest.state}, {dest.country}</p>
-                    </div>
-                    <span
-                      className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded ${
-                        dest.isTrending
-                          ? 'bg-[#C7F36B]/15 text-[#C7F36B] border border-[#C7F36B]/30'
-                          : 'bg-[#B69AE8]/15 text-[#B69AE8] border border-[#B69AE8]/30'
+                  return (
+                    <div
+                      key={dest.id}
+                      onClick={() => handleFlyTo(dest)}
+                      className={`p-4 rounded-xl plum-card cursor-pointer transition-all ${
+                        isSelected
+                          ? 'border-[#C7F36B] ring-1 ring-[#C7F36B]/50'
+                          : 'hover:border-[#B69AE8]/50'
                       }`}
                     >
-                      {dest.primaryCategory}
-                    </span>
-                  </div>
+                      <div className="flex items-start justify-between gap-2 mb-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-[#F3F1FA]">{dest.name}</h4>
+                          <p className="text-xs text-[#8E87A2]">{dest.state}, {dest.country}</p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded ${
+                            dest.isTrending
+                              ? 'bg-[#C7F36B]/15 text-[#C7F36B] border border-[#C7F36B]/30'
+                              : 'bg-[#B69AE8]/15 text-[#B69AE8] border border-[#B69AE8]/30'
+                          }`}
+                        >
+                          {dest.primaryCategory}
+                        </span>
+                      </div>
 
-                  <div className="flex items-center justify-between text-xs py-2 border-t border-[rgba(182,154,232,0.15)]">
-                    <span className="text-[#8E87A2]">Suitability ({selectedSeason})</span>
-                    <span className="font-mono font-bold text-[#C7F36B]">{suitability}/100</span>
-                  </div>
+                      <div className="flex items-center justify-between text-xs py-2 border-t border-[rgba(182,154,232,0.15)]">
+                        <span className="text-[#8E87A2]">Suitability ({selectedSeason})</span>
+                        <span className="font-mono font-bold text-[#C7F36B]">{suitability}/100</span>
+                      </div>
 
-                  <div className="flex items-center justify-between text-xs pt-2 border-t border-[rgba(182,154,232,0.15)]">
-                    <span className="text-[#8E87A2]">Search Growth</span>
-                    <span className="font-mono font-semibold text-[#B69AE8]">{dest.searchGrowthYoY}</span>
-                  </div>
-                </div>
-              );
-            })}
+                      <div className="flex items-center justify-between text-xs pt-2 border-t border-[rgba(182,154,232,0.15)]">
+                        <span className="text-[#8E87A2]">Search Growth</span>
+                        <span className="font-mono font-semibold text-[#B69AE8]">{dest.searchGrowthYoY}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -849,23 +1293,35 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
               <div>
                 <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
                   <span>Current Weather</span>
-                  <span className="text-[10px] font-mono text-[#C7F36B]">
-                    {weatherData?.isRealData ? 'Live Open-Meteo' : 'Demo Telemetry'}
+                  <span className={`text-[10px] font-mono ${weatherData?.isRealData ? 'text-[#C7F36B]' : 'text-amber-300'}`}>
+                    {weatherData?.isRealData
+                      ? weatherData.isCached
+                        ? 'Cached Open-Meteo'
+                        : 'Live Open-Meteo'
+                      : 'Unavailable'}
                   </span>
                 </div>
-                <div className="flex items-baseline gap-2 mt-1">
-                  <span className="text-3xl font-bold font-mono text-[#F3F1FA]">
-                    {weatherData?.current.temperature ?? 22}°C
-                  </span>
-                  <span className="text-xs text-[#C7F36B] font-medium">
-                    {weatherData?.current.weatherCondition ?? 'Clear Sky'}
-                  </span>
-                </div>
-                <div className="text-[11px] text-[#8E87A2] mt-2 space-y-0.5">
-                  <p>Humidity: <strong className="text-[#F3F1FA]">{weatherData?.current.relativeHumidity ?? 55}%</strong></p>
-                  <p>Wind: <strong className="text-[#F3F1FA]">{weatherData?.current.windSpeed ?? 12} km/h</strong></p>
-                  <p>Cloud Cover: <strong className="text-[#F3F1FA]">{weatherData?.current.cloudCover ?? 20}%</strong></p>
-                </div>
+                {weatherData?.isRealData && weatherData.current ? (
+                  <>
+                    <div className="flex items-baseline gap-2 mt-1">
+                      <span className="text-3xl font-bold font-mono text-[#F3F1FA]">
+                        {weatherData.current.temperature}°C
+                      </span>
+                      <span className="text-xs text-[#C7F36B] font-medium">
+                        {weatherData.current.weatherCondition}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#8E87A2] mt-2 space-y-0.5">
+                      <p>Humidity: <strong className="text-[#F3F1FA]">{weatherData.current.relativeHumidity}%</strong></p>
+                      <p>Wind: <strong className="text-[#F3F1FA]">{weatherData.current.windSpeed} km/h</strong></p>
+                      <p>Cloud Cover: <strong className="text-[#F3F1FA]">{weatherData.current.cloudCover}%</strong></p>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-amber-200/90 mt-3">
+                    {weatherData?.error || 'Live Open-Meteo observations unavailable.'}
+                  </p>
+                )}
               </div>
 
               {/* 7-Day Micro Forecast */}
@@ -873,23 +1329,27 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
                 <span className="text-[10px] font-mono text-[#8E87A2] block mb-1">
                   7-Day Forecast (Max / Min)
                 </span>
-                <div className="grid grid-cols-7 gap-1 text-center">
-                  {(weatherData?.daily || []).slice(0, 7).map((d, i) => (
-                    <div key={i} className="p-1 rounded bg-[#1B1527] text-[10px]">
-                      <span className="text-[#8E87A2] block">{d.date.slice(5)}</span>
-                      <span className="font-mono text-[#C7F36B] font-bold block">{d.tempMax}°</span>
-                      <span className="font-mono text-[#8E87A2] block">{d.tempMin}°</span>
-                    </div>
-                  ))}
-                </div>
+                {weatherData?.isRealData && weatherData.daily.length > 0 ? (
+                  <div className="grid grid-cols-7 gap-1 text-center">
+                    {weatherData.daily.slice(0, 7).map((d, i) => (
+                      <div key={i} className="p-1 rounded bg-[#1B1527] text-[10px]">
+                        <span className="text-[#8E87A2] block">{d.date.slice(5)}</span>
+                        <span className="font-mono text-[#C7F36B] font-bold block">{d.tempMax}°</span>
+                        <span className="font-mono text-[#8E87A2] block">{d.tempMin}°</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="text-[10px] text-[#8E87A2]">Forecast unavailable</span>
+                )}
               </div>
             </div>
 
-            {/* 2. Explainable Tourism Trend Score */}
+            {/* 2. Explainable Tourism Trend Score (Illustrative Modelled Index) */}
             <div className="p-4 rounded-xl plum-card flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
-                  <span>Tourism Trend Score</span>
+                  <span>Trend Score (Model)</span>
                   <span className="text-xs font-mono font-bold text-[#C7F36B]">
                     {trendScoreBreakdown.finalTrendScore} / 100
                   </span>
@@ -904,30 +1364,34 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
 
                 <div className="space-y-1.5 text-[11px]">
                   <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Google Search Index (30%):</span>
+                    <span className="text-[#8E87A2]">Catalog Search (30%):</span>
                     <span className="font-mono text-[#F3F1FA]">{trendScoreBreakdown.searchInterestFactor.measuredValue} pts</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Weather Suitability (25%):</span>
-                    <span className="font-mono text-[#C7F36B]">{trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex} pts</span>
+                    <span className="text-[#8E87A2]">Weather Index (25%):</span>
+                    <span className="font-mono text-[#C7F36B]">
+                      {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex !== null
+                        ? `${trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex} pts`
+                        : 'N/A'}
+                    </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Seasonal Alignment (20%):</span>
+                    <span className="text-[#8E87A2]">Seasonal Fit (20%):</span>
                     <span className="font-mono text-[#B69AE8]">{trendScoreBreakdown.seasonalDemandFactor.modelPrediction} pts</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Historical Baseline (15%):</span>
+                    <span className="text-[#8E87A2]">Catalog Hist. (15%):</span>
                     <span className="font-mono text-[#F3F1FA]">{trendScoreBreakdown.historicalPatternFactor.measuredBenchmark} pts</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Event Surge Factor (10%):</span>
+                    <span className="text-[#8E87A2]">Event Mult. (10%):</span>
                     <span className="font-mono text-[#C7F36B]">{trendScoreBreakdown.eventImpactFactor.eventSurgeFactor} pts</span>
                   </div>
                 </div>
               </div>
 
               <p className="text-[10px] text-[#8E87A2] mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)]">
-                Measured from Google Trends & Open-Meteo atmospheric telemetry.
+                Illustrative weighted index (not a live Google Trends feed).
               </p>
             </div>
 
@@ -937,7 +1401,9 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
                 <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
                   <span>Weather Suitability Index</span>
                   <span className="text-xs font-bold text-[#C7F36B]">
-                    {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex}/100
+                    {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex !== null
+                      ? `${trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex}/100`
+                      : 'Unavailable'}
                   </span>
                 </div>
                 <p className="text-xs text-[#BCB5CE] mt-1">
@@ -952,15 +1418,15 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
                 </div>
 
                 <div className="mt-3">
-                  <span className="text-xs text-[#8E87A2] block mb-1">Search Interest Growth</span>
+                  <span className="text-xs text-[#8E87A2] block mb-1">Catalog Search Benchmark</span>
                   <span className="text-sm font-mono font-bold text-[#C7F36B]">
-                    {selectedDestination.searchGrowthYoY} YoY
+                    {selectedDestination.searchGrowthYoY} (static)
                   </span>
                 </div>
               </div>
 
               <div className="mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)] text-[11px] text-[#8E87A2]">
-                Ranked <strong className="text-[#F3F1FA]">#{selectedDestination.rank}</strong> in global tourism velocity
+                Catalog Rank <strong className="text-[#F3F1FA]">#{selectedDestination.rank}</strong>
               </div>
             </div>
 

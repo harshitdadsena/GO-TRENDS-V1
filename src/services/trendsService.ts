@@ -3,28 +3,31 @@ import { DestinationWeatherData } from './weatherService';
 import { TOURISM_EVENTS } from './eventService';
 
 export interface WeatherSuitabilityBreakdown {
-  score: number; // 0 - 100
-  verdict: 'Optimal' | 'Favorable' | 'Moderate' | 'Adverse';
+  score: number | null; // 0 - 100, null when live weather is unavailable
+  verdict: 'Optimal' | 'Favorable' | 'Moderate' | 'Adverse' | 'Unavailable';
   categoryEvaluated: DestinationCategory;
-  tempScore: number;
-  precipitationScore: number;
-  windScore: number;
-  cloudScore: number;
+  tempScore: number | null;
+  precipitationScore: number | null;
+  windScore: number | null;
+  cloudScore: number | null;
   explanation: string;
+  isBasedOnLiveWeather: boolean;
 }
 
 export interface ExplainableTrendScore {
-  finalTrendScore: number; // 0 - 100 calculated index
+  finalTrendScore: number; // 0 - 100 illustrative composite index
+  isWeatherIncluded: boolean;
   searchInterestFactor: {
     measuredValue: number; // 0 - 100
     weight: number; // 30%
     contribution: number;
     description: string;
+    isLiveData: boolean;
   };
   weatherSuitabilityFactor: {
-    calculatedIndex: number; // 0 - 100
+    calculatedIndex: number | null; // 0 - 100 or null when unavailable
     weight: number; // 25%
-    contribution: number;
+    contribution: number | null;
     description: string;
   };
   seasonalDemandFactor: {
@@ -54,22 +57,24 @@ export interface ExplainableTrendScore {
 }
 
 /**
- * Calculates Weather Suitability Index based on Destination Category & Real Open-Meteo Current Metrics
+ * Calculates a rule-based Weather Suitability Index using real Open-Meteo current observations.
+ * Returns score: null / verdict: 'Unavailable' when live weather data is missing.
  */
 export function calculateWeatherSuitability(
   category: DestinationCategory,
   weather: DestinationWeatherData | null
 ): WeatherSuitabilityBreakdown {
-  if (!weather || !weather.current) {
+  if (!weather || !weather.isRealData || !weather.current) {
     return {
-      score: 82,
-      verdict: 'Favorable',
+      score: null,
+      verdict: 'Unavailable',
       categoryEvaluated: category,
-      tempScore: 80,
-      precipitationScore: 85,
-      windScore: 80,
-      cloudScore: 80,
-      explanation: 'Seasonal baseline applied (live telemetry syncing)',
+      tempScore: null,
+      precipitationScore: null,
+      windScore: null,
+      cloudScore: null,
+      explanation: weather?.error || 'Live Open-Meteo weather unavailable.',
+      isBasedOnLiveWeather: false,
     };
   }
 
@@ -83,7 +88,6 @@ export function calculateWeatherSuitability(
 
   switch (category) {
     case 'Beaches': {
-      // Ideal temp: 24°C - 32°C. Penalty for cold or heavy rain.
       if (temperature >= 24 && temperature <= 32) tempScore = 98;
       else if (temperature >= 20 && temperature < 24) tempScore = 80;
       else if (temperature > 32 && temperature <= 36) tempScore = 82;
@@ -93,12 +97,11 @@ export function calculateWeatherSuitability(
       windScore = windSpeed <= 20 ? 95 : windSpeed <= 35 ? 70 : 40;
       cloudScore = cloudCover <= 25 ? 98 : cloudCover <= 60 ? 80 : 50;
 
-      explanation = `Beach climate index: ${temperature}°C with ${precipitation === 0 ? 'zero rain' : `${precipitation}mm rain`} and ${cloudCover}% cloud cover.`;
+      explanation = `Beach rule index: ${temperature}°C, ${precipitation}mm precip, ${cloudCover}% cloud cover.`;
       break;
     }
 
     case 'Hill Stations': {
-      // Ideal temp: 14°C - 23°C pleasant. Low precipitation is key to avoid landslides.
       if (temperature >= 14 && temperature <= 22) tempScore = 96;
       else if (temperature >= 8 && temperature < 14) tempScore = 85;
       else if (temperature >= 23 && temperature <= 27) tempScore = 78;
@@ -106,31 +109,26 @@ export function calculateWeatherSuitability(
 
       precipScore = precipitation === 0 ? 98 : precipitation < 5 ? 75 : 30;
       windScore = windSpeed <= 18 ? 95 : 65;
-      cloudScore = cloudCover <= 50 ? 90 : 75; // Some clouds / mist are scenic in hill stations
+      cloudScore = cloudCover <= 50 ? 90 : 75;
 
-      explanation = `Hill station suitability: ${temperature}°C crisp temperature, safe mountain pass clearance.`;
+      explanation = `Hill station rule index: ${temperature}°C, ${precipitation}mm precip, ${windSpeed} km/h wind.`;
       break;
     }
 
     case 'Wildlife': {
-      // Moderate temperature, dry conditions offer best animal visibility around watering holes.
-      if (temperature >= 18 && temperature <= 30) tempScore = 94;
-      else tempScore = 70;
-
+      tempScore = temperature >= 18 && temperature <= 30 ? 94 : 70;
       precipScore = precipitation === 0 ? 98 : precipitation < 3 ? 70 : 35;
       windScore = windSpeed <= 25 ? 90 : 65;
       cloudScore = cloudCover <= 40 ? 95 : 75;
 
-      explanation = `Wildlife safari index: Dry terrain profile, elevated species visibility conditions.`;
+      explanation = `Wildlife rule index: ${temperature}°C, ${precipitation}mm precip, ${cloudCover}% cloud cover.`;
       break;
     }
 
     case 'Adventure Tourism': {
-      // Favorable for skiing (snow/cold) or hiking (dry/clear).
-      if (temperature <= 2 && category === 'Adventure Tourism') {
-        // Alpine snow adventure
+      if (temperature <= 2) {
         tempScore = 95;
-        precipScore = 90; // Snow is welcomed
+        precipScore = 90;
       } else if (temperature >= 12 && temperature <= 24) {
         tempScore = 92;
         precipScore = precipitation === 0 ? 95 : 55;
@@ -141,15 +139,11 @@ export function calculateWeatherSuitability(
       windScore = windSpeed <= 30 ? 85 : 45;
       cloudScore = cloudCover <= 60 ? 88 : 65;
 
-      explanation = `Adventure viability: Wind profile at ${windSpeed} km/h and steady terrain footing.`;
+      explanation = `Adventure rule index: ${temperature}°C, ${windSpeed} km/h wind, ${precipitation}mm precip.`;
       break;
     }
 
-    case 'Heritage Sites':
-    case 'Religious Tourism':
-    case 'Festivals and Events':
     default: {
-      // Walking comfort temp: 15°C - 25°C.
       if (temperature >= 15 && temperature <= 25) tempScore = 96;
       else if (temperature >= 10 && temperature < 15) tempScore = 84;
       else if (temperature > 25 && temperature <= 30) tempScore = 82;
@@ -159,7 +153,7 @@ export function calculateWeatherSuitability(
       windScore = windSpeed <= 25 ? 92 : 68;
       cloudScore = cloudCover <= 60 ? 92 : 78;
 
-      explanation = `Pedestrian comfort: ${temperature}°C with ${precipitation}mm precipitation index.`;
+      explanation = `Outdoor comfort rule index: ${temperature}°C, ${precipitation}mm precip.`;
       break;
     }
   }
@@ -186,87 +180,94 @@ export function calculateWeatherSuitability(
     windScore,
     cloudScore,
     explanation,
+    isBasedOnLiveWeather: true,
   };
 }
 
 /**
- * Computes the Multi-Factor Tourism Trend Score (0-100)
+ * Computes an illustrative multi-factor Tourism Trend Score (0-100).
+ * Renormalizes over available non-weather inputs if live weather is unavailable.
  */
 export function computeExplainableTrendScore(
   destination: DestinationEntity,
   currentSeason: TourismSeason,
-  weather: DestinationWeatherData | null
+  weather: DestinationWeatherData | null,
+  liveSearchIndex?: number | null
 ): ExplainableTrendScore {
   const weatherSuitability = calculateWeatherSuitability(destination.primaryCategory, weather);
+  const hasLiveSearch = typeof liveSearchIndex === 'number' && Number.isFinite(liveSearchIndex);
+  const searchVal = hasLiveSearch ? Math.round(liveSearchIndex) : destination.searchInterestIndex;
 
-  // 1. Google Trends Search Interest (Weight: 30%)
-  const searchWeight = 0.3;
-  const searchVal = destination.searchInterestIndex;
-  const searchContrib = searchVal * searchWeight;
-
-  // 2. Weather Suitability (Weight: 25%)
-  const weatherWeight = 0.25;
-  const weatherVal = weatherSuitability.score;
-  const weatherContrib = weatherVal * weatherWeight;
-
-  // 3. Seasonal Demand Factor (Weight: 20%)
-  const seasonWeight = 0.2;
+  const searchContrib = searchVal * 0.3;
+  const weatherContrib =
+    weatherSuitability.score !== null ? weatherSuitability.score * 0.25 : null;
   const seasonVal = destination.seasonalSuitability[currentSeason] || 80;
-  const seasonContrib = seasonVal * seasonWeight;
-
-  // 4. Historical Tourism Patterns (Weight: 15%)
-  const histWeight = 0.15;
+  const seasonContrib = seasonVal * 0.2;
   const histVal = destination.historicalVisitorIndex;
-  const histContrib = histVal * histWeight;
+  const histContrib = histVal * 0.15;
 
-  // 5. Upcoming Festivals & Events (Weight: 10%)
-  const eventWeight = 0.1;
   const matchingEvents = TOURISM_EVENTS.filter((e) => e.destinationId === destination.id);
   const eventMultiplier = matchingEvents.length > 0 ? matchingEvents[0].surgeMultiplier : 1.0;
   const eventVal = Math.min(100, Math.round(eventMultiplier * 60));
-  const eventContrib = eventVal * eventWeight;
+  const eventContrib = eventVal * 0.1;
 
-  const total = Math.round(searchContrib + weatherContrib + seasonContrib + histContrib + eventContrib);
+  const rawTotal =
+    weatherContrib !== null
+      ? searchContrib + weatherContrib + seasonContrib + histContrib + eventContrib
+      : (searchContrib + seasonContrib + histContrib + eventContrib) / 0.75;
 
   return {
-    finalTrendScore: Math.min(100, Math.max(0, total)),
+    finalTrendScore: Math.min(100, Math.max(0, Math.round(rawTotal))),
+    isWeatherIncluded: weatherContrib !== null,
     searchInterestFactor: {
       measuredValue: searchVal,
       weight: 30,
-      contribution: parseFloat(searchContrib.toFixed(1)),
-      description: `Google Trends search volume (${destination.searchGrowthYoY})`,
+      contribution: Number(searchContrib.toFixed(1)),
+      description: hasLiveSearch
+        ? 'Live Google Trends (SerpApi) normalized 0–100 score'
+        : `Static catalog search benchmark (${destination.searchGrowthYoY} catalog label — not live Google Trends)`,
+      isLiveData: hasLiveSearch,
     },
     weatherSuitabilityFactor: {
-      calculatedIndex: weatherVal,
+      calculatedIndex: weatherSuitability.score,
       weight: 25,
-      contribution: parseFloat(weatherContrib.toFixed(1)),
-      description: `${weatherSuitability.verdict} rating (${weatherSuitability.score}/100) via Open-Meteo telemetry`,
+      contribution: weatherContrib !== null ? Number(weatherContrib.toFixed(1)) : null,
+      description:
+        weatherSuitability.score !== null
+          ? `${weatherSuitability.verdict} (${weatherSuitability.score}/100) via ${weather?.isCached ? 'cached' : 'live'} Open-Meteo`
+          : 'Unavailable (live Open-Meteo weather missing; score renormalized)',
     },
     seasonalDemandFactor: {
       modelPrediction: seasonVal,
       weight: 20,
-      contribution: parseFloat(seasonContrib.toFixed(1)),
-      description: `Seasonal alignment index for ${currentSeason} (${seasonVal}/100)`,
+      contribution: Number(seasonContrib.toFixed(1)),
+      description: `Catalog seasonal suitability index for ${currentSeason} (${seasonVal}/100)`,
     },
     historicalPatternFactor: {
       measuredBenchmark: histVal,
       weight: 15,
-      contribution: parseFloat(histContrib.toFixed(1)),
-      description: `5-year municipal visitor velocity baseline (${histVal}/100)`,
+      contribution: Number(histContrib.toFixed(1)),
+      description: `Static catalog historical index (${histVal}/100)`,
     },
     eventImpactFactor: {
       eventSurgeFactor: eventVal,
       weight: 10,
-      contribution: parseFloat(eventContrib.toFixed(1)),
-      description: matchingEvents.length > 0
-        ? `${matchingEvents[0].name} (+${Math.round((matchingEvents[0].surgeMultiplier - 1) * 100)}% surge)`
-        : 'Baseline cultural calendar cadence',
+      contribution: Number(eventContrib.toFixed(1)),
+      description:
+        matchingEvents.length > 0
+          ? `${matchingEvents[0].name} (+${Math.round((matchingEvents[0].surgeMultiplier - 1) * 100)}% modelled multiplier)`
+          : 'No catalog event listed (baseline 1.0x)',
     },
     dataAttribution: {
       isRealWeather: weather?.isRealData ?? false,
-      weatherSource: 'Open-Meteo API (WMO Standard)',
-      trendsSource: 'Indexed Global Search Signals',
-      modelNotes: 'Weather suitability assesses atmospheric comfort; trend score reflects composite demand probability.',
+      weatherSource: weather?.isRealData
+        ? `Open-Meteo API (${weather.isCached ? 'cached' : 'live'})`
+        : 'Unavailable',
+      trendsSource: hasLiveSearch
+        ? 'Google Trends via SerpApi (live)'
+        : 'GO TRENDS destination catalog (static benchmark)',
+      modelNotes:
+        'Illustrative rule-based weighted index (not a statistically validated forecast).',
     },
   };
 }

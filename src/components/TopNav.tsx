@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { Download, FileText, Printer, X, Sparkles } from 'lucide-react';
+import { Download, FileText, Printer, X } from 'lucide-react';
 import { DashboardView } from './Sidebar';
+import { DESTINATION_CATALOG } from '../services/destinationService';
+import { TOURISM_EVENTS } from '../services/eventService';
 
 interface TopNavProps {
   currentView: DashboardView;
@@ -21,16 +23,31 @@ export const TopNav: React.FC<TopNavProps> = ({ currentView, onSelectView }) => 
 
   const handleExportJSON = () => {
     const reportData = {
-      platform: "GO TRENDS Intelligence Platform",
+      platform: 'GO TRENDS Tourism Intelligence Platform',
       generatedAt: new Date().toISOString(),
-      analyst: "Elena Vance",
-      keyMetrics: {
-        globalVelocity: "+24.8% YoY",
-        peakSurgeProjected: "1.84M travelers",
-        flightSentiment: "89.4 / 100",
-        weatherSuitabilityAvg: "92.4% Optimal",
+      dataProvenance: {
+        destinations: 'GO TRENDS destination catalog (static curated benchmarks, NOT live Google Trends)',
+        events: 'GO TRENDS events calendar (static curated estimates)',
+        weather: 'Open-Meteo API (retrieved live per destination inside the dashboard/Copilot)',
+        liveGoogleTrends: 'Requires optional server-side SERPAPI_API_KEY configuration',
       },
-      topHubs: ["Kyoto (+38.2%)", "Amalfi Coast (+29.6%)", "Reykjavik (+34.8%)", "Manali (+33.4%)"],
+      summary: {
+        trackedDestinations: DESTINATION_CATALOG.length,
+        trendingDestinations: DESTINATION_CATALOG.filter((d) => d.isTrending).length,
+        trackedEvents: TOURISM_EVENTS.length,
+      },
+      destinations: DESTINATION_CATALOG.map((d) => ({
+        id: d.id,
+        name: d.name,
+        country: d.country,
+        category: d.primaryCategory,
+        rank: d.rank,
+        bestSeason: d.bestSeason,
+        catalogSearchBenchmark: d.searchInterestIndex,
+        catalogSearchGrowthLabel: d.searchGrowthYoY,
+        seasonalSuitability: d.seasonalSuitability,
+      })),
+      events: TOURISM_EVENTS,
     };
 
     const blob = new Blob([JSON.stringify(reportData, null, 2)], { type: 'application/json' });
@@ -111,10 +128,9 @@ export const TopNav: React.FC<TopNavProps> = ({ currentView, onSelectView }) => 
                 Download verified tourism intelligence summary incorporating:
               </p>
               <ul className="list-disc pl-5 space-y-1 text-[#B69AE8]">
-                <li>Global tourism velocity indicators (+24.8% YoY)</li>
-                <li>Real-time Open-Meteo weather suitability ratings</li>
-                <li>Google Trends indexed search interest and surge projections</li>
-                <li>Upcoming cultural festivals and attendance impacts</li>
+                <li>{DESTINATION_CATALOG.length} GO TRENDS destination catalog entries and seasonal suitability matrices</li>
+                <li>{TOURISM_EVENTS.length} tracked events with modelled surge multipliers</li>
+                <li>Explicit data provenance and static-vs-live disclaimers</li>
               </ul>
             </div>
 

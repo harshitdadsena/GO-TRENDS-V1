@@ -9,6 +9,8 @@ interface DestinationGridProps {
   onSelectDestination: (dest: DestinationEntity) => void;
   selectedSeason: TourismSeason;
   onOpenCopilot: (prompt?: string) => void;
+  searchQuery?: string;
+  onClearSearch?: () => void;
 }
 
 export const DestinationGrid: React.FC<DestinationGridProps> = ({
@@ -17,23 +19,44 @@ export const DestinationGrid: React.FC<DestinationGridProps> = ({
   onSelectDestination,
   selectedSeason,
   onOpenCopilot,
+  searchQuery,
+  onClearSearch,
 }) => {
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between pb-2 border-b border-[rgba(182,154,232,0.18)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[rgba(182,154,232,0.18)]">
         <div>
           <h2 className="text-sm font-semibold tracking-tight text-[#F3F1FA]">
             Monitored Global Tourism Hubs
           </h2>
           <p className="text-xs text-[#8E87A2]">
-            Ranked by Google Trends search momentum, seasonal suitability, and forward booking interest
+            Catalog rankings, seasonal suitability matrices, and search benchmarks (live Google Trends optional via server provider)
           </p>
         </div>
-        <span className="text-xs font-mono text-[#B69AE8]">
-          Showing {destinations.length} Hubs
+        <span className="text-xs font-mono text-[#B69AE8]" aria-live="polite">
+          Showing {destinations.length} {destinations.length === 1 ? 'Hub' : 'Hubs'}
         </span>
       </div>
 
+      {destinations.length === 0 ? (
+        <div className="rounded-2xl plum-card p-8 text-center space-y-2.5">
+          <p className="text-sm font-semibold text-[#F3F1FA]">No destinations found</p>
+          <p className="text-xs text-[#8E87A2]">
+            {searchQuery
+              ? `No catalog hubs matched "${searchQuery}". Try another destination name, state, country, or category.`
+              : 'No catalog hubs match the current filter.'}
+          </p>
+          {onClearSearch && searchQuery && (
+            <button
+              type="button"
+              onClick={onClearSearch}
+              className="mt-1 inline-flex items-center px-3.5 py-1.5 rounded-lg bg-[#342749] border border-[rgba(182,154,232,0.3)] text-xs font-semibold text-[#C7F36B] hover:border-[#C7F36B] transition-colors"
+            >
+              Clear search
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
         {destinations.map((dest) => {
           const isSelected = selectedDestination.id === dest.id;
@@ -90,7 +113,7 @@ export const DestinationGrid: React.FC<DestinationGridProps> = ({
                     <span className="font-mono text-sm font-bold text-[#C7F36B] drop-shadow-md">
                       {dest.searchInterestIndex}
                     </span>
-                    <p className="text-[9px] text-[#BCB5CE] font-mono">SEARCH PTS</p>
+                    <p className="text-[9px] text-[#BCB5CE] font-mono">CATALOG IDX</p>
                   </div>
                 </div>
               </div>
@@ -138,6 +161,7 @@ export const DestinationGrid: React.FC<DestinationGridProps> = ({
           );
         })}
       </div>
+      )}
     </div>
   );
 };
