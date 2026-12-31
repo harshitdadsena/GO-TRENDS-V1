@@ -1,0 +1,142 @@
+import React, { useState } from 'react';
+import { Download, FileText, Printer, X, Sparkles } from 'lucide-react';
+import { DashboardView } from './Sidebar';
+
+interface TopNavProps {
+  currentView: DashboardView;
+  onSelectView: (view: DashboardView) => void;
+  onOpenCopilot: () => void;
+}
+
+export const TopNav: React.FC<TopNavProps> = ({ currentView, onSelectView }) => {
+  const [showExportModal, setShowExportModal] = useState<boolean>(false);
+
+  const navLinks: { id: DashboardView; label: string }[] = [
+    { id: 'overview', label: 'Overview Cockpit' },
+    { id: 'map', label: 'Spatial Map' },
+    { id: 'predictive', label: 'Predictive Trends' },
+    { id: 'weather', label: 'Weather Intel' },
+    { id: 'festivals', label: 'Festivals & Events' },
+  ];
+
+  const handleExportJSON = () => {
+    const reportData = {
+      platform: "GO TRENDS Intelligence Platform",
+      generatedAt: new Date().toISOString(),
+      analyst: "Elena Vance",
+      keyMetrics: {
+        globalVelocity: "+24.8% YoY",
+        peakSurgeProjected: "1.84M travelers",
+        flightSentiment: "89.4 / 100",
+        weatherSuitabilityAvg: "92.4% Optimal",
+      },
+      topHubs: ["Kyoto (+38.2%)", "Amalfi Coast (+29.6%)", "Reykjavik (+34.8%)", "Manali (+33.4%)"],
+    };
+
+    const blob = new Blob([JSON.stringify(reportData, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `GO-TRENDS-Intelligence-Report-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  return (
+    <>
+      <header className="sticky top-0 z-20 flex items-center justify-between gap-8 px-8 h-16 bg-[#21182F]/85 backdrop-blur-md border-b border-[rgba(182,154,232,0.18)] shadow-lg">
+        {/* Zone 1: Single text element wordmark */}
+        <a
+          href="/"
+          className="text-base font-bold tracking-tight text-[#F3F1FA] whitespace-nowrap shrink-0 flex items-center gap-2"
+        >
+          <span className="text-brand-gradient">GO TRENDS</span>
+          <span className="text-[#B69AE8] text-xs font-mono font-normal">/ SaaS Intel</span>
+        </a>
+
+        {/* Zone 2: 4-5 single-line clean text navigation links (No Anomaly tab) */}
+        <nav className="hidden md:flex items-center gap-6 text-xs font-semibold text-[#BCB5CE]">
+          {navLinks.map((link) => (
+            <button
+              key={link.id}
+              onClick={() => onSelectView(link.id)}
+              className={`hover:text-[#F3F1FA] transition-colors whitespace-nowrap shrink-0 ${
+                currentView === link.id
+                  ? 'text-[#C7F36B] font-bold border-b-2 border-[#C7F36B] pb-0.5'
+                  : ''
+              }`}
+            >
+              {link.label}
+            </button>
+          ))}
+        </nav>
+
+        {/* Zone 3: 1 primary action */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            onClick={() => setShowExportModal(true)}
+            className="px-4 py-2 text-xs font-bold text-[#111018] bg-gradient-to-r from-[#B69AE8] to-[#C7F36B] rounded-xl hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 flex items-center gap-1.5 shadow-md"
+          >
+            <Download className="w-3.5 h-3.5 text-[#111018]" />
+            <span>Export Report</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Export Report Modal */}
+      {showExportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
+          <div className="relative w-full max-w-lg rounded-2xl plum-card shadow-2xl p-6 bg-[#251D33]">
+            <div className="flex items-center justify-between pb-3 border-b border-[rgba(182,154,232,0.2)] mb-4">
+              <div className="flex items-center gap-2">
+                <FileText className="w-4 h-4 text-[#C7F36B]" />
+                <h3 className="text-sm font-bold text-[#F3F1FA]">
+                  Export Tourism Intelligence Briefing
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowExportModal(false)}
+                className="p-1 rounded text-[#8E87A2] hover:text-[#F3F1FA]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs text-[#BCB5CE] mb-6">
+              <p>
+                Download verified tourism intelligence summary incorporating:
+              </p>
+              <ul className="list-disc pl-5 space-y-1 text-[#B69AE8]">
+                <li>Global tourism velocity indicators (+24.8% YoY)</li>
+                <li>Real-time Open-Meteo weather suitability ratings</li>
+                <li>Google Trends indexed search interest and surge projections</li>
+                <li>Upcoming cultural festivals and attendance impacts</li>
+              </ul>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-4 border-t border-[rgba(182,154,232,0.2)]">
+              <button
+                onClick={handlePrint}
+                className="px-3.5 py-2 rounded-xl bg-[#342749] border border-[rgba(182,154,232,0.25)] text-xs font-semibold text-[#F3F1FA] hover:bg-[#3D2E55] transition-colors flex items-center gap-1.5"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print View
+              </button>
+              <button
+                onClick={handleExportJSON}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#B69AE8] to-[#C7F36B] text-[#111018] text-xs font-bold hover:opacity-90 transition-opacity flex items-center gap-1.5 shadow-md"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download JSON Dataset
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

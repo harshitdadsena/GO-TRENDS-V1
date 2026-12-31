@@ -1,0 +1,125 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+
+  --color-wisteria: #B69AE8;
+  --color-deep-purple: #7655B8;
+  --color-lime-accent: #C7F36B;
+  --color-midnight-violet: #21182F;
+  --color-muted-plum: #302440;
+  --color-plum-surface: #271E36;
+  --color-plum-card: rgba(45, 35, 62, 0.75);
+  --color-plum-border: rgba(182, 154, 232, 0.2);
+}
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  font-family: var(--font-sans);
+  background: 
+    radial-gradient(ellipse at 10% 10%, rgba(182, 154, 232, 0.22), transparent 45%),
+    radial-gradient(ellipse at 90% 85%, rgba(199, 243, 107, 0.12), transparent 40%),
+    radial-gradient(ellipse at 50% 50%, rgba(118, 85, 184, 0.15), transparent 50%),
+    linear-gradient(135deg, #21182F 0%, #302440 50%, #1B1527 100%);
+  background-attachment: fixed;
+  color: #F3F1FA;
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* Translucent Plum Card Surface */
+.plum-card {
+  background: rgba(38, 29, 52, 0.72);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(182, 154, 232, 0.2);
+  box-shadow: 0 10px 30px -10px rgba(17, 12, 26, 0.5);
+}
+
+.plum-card-hover:hover {
+  border-color: rgba(199, 243, 107, 0.4);
+  box-shadow: 0 12px 36px -8px rgba(199, 243, 107, 0.1);
+}
+
+.plum-card-solid {
+  background: #251D33;
+  border: 1px solid rgba(182, 154, 232, 0.22);
+}
+
+/* Custom subtle scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #21182F;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #4A3865;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #7655B8;
+}
+
+/* Subtle gradient text utility */
+.text-brand-gradient {
+  background: linear-gradient(135deg, #B69AE8 0%, #C7F36B 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* MapLibre styling overrides for dark violet/purple theme */
+.maplibregl-popup-content {
+  background: #251D33 !important;
+  color: #F3F1FA !important;
+  border: 1px solid rgba(182, 154, 232, 0.3) !important;
+  border-radius: 12px !important;
+  padding: 12px 14px !important;
+  box-shadow: 0 10px 25px rgba(10, 8, 16, 0.6) !important;
+}
+
+.maplibregl-popup-anchor-top .maplibregl-popup-tip {
+  border-bottom-color: #251D33 !important;
+}
+.maplibregl-popup-anchor-bottom .maplibregl-popup-tip {
+  border-top-color: #251D33 !important;
+}
+.maplibregl-popup-anchor-left .maplibregl-popup-tip {
+  border-right-color: #251D33 !important;
+}
+.maplibregl-popup-anchor-right .maplibregl-popup-tip {
+  border-left-color: #251D33 !important;
+}
+
+.maplibregl-ctrl-group {
+  background: #251D33 !important;
+  border: 1px solid rgba(182, 154, 232, 0.25) !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+}
+
+.maplibregl-ctrl-group button {
+  background-color: transparent !important;
+  border-color: rgba(182, 154, 232, 0.15) !important;
+}
+
+.maplibregl-ctrl-group button svg path {
+  fill: #B69AE8 !important;
+}
+
+/* Map tiles color grade to midnight violet & purple */
+.custom-dark-purple-map .maplibregl-canvas {
+  filter: brightness(0.85) contrast(1.15) hue-rotate(250deg) saturate(1.2);
+}

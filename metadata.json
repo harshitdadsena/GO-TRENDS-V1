@@ -1,0 +1,6 @@
+{
+  "name": "GO TRENDS — Tourism Intelligence & Predictive Analytics",
+  "description": "Quest AI-inspired tourism intelligence platform featuring MapLibre GL interactive mapping, Open-Meteo weather telemetry, Google Trends surge forecasting, and an AI copilot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
