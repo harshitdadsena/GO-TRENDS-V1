@@ -9,10 +9,12 @@ import {
   ChevronRight,
   TrendingUp,
   Sparkles,
+  Globe2,
 } from 'lucide-react';
 
 export type DashboardView =
   | 'overview'
+  | 'india'
   | 'map'
   | 'predictive'
   | 'weather'
@@ -35,6 +37,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const navItems = [
     { id: 'overview' as const, label: 'Overview Cockpit', icon: Layers },
+    { id: 'india' as const, label: 'India Discovery', icon: Globe2 },
     { id: 'map' as const, label: 'Spatial Map', icon: Compass },
     { id: 'predictive' as const, label: 'Predictive Trends', icon: Activity },
     { id: 'weather' as const, label: 'Weather Intelligence', icon: CloudSun },

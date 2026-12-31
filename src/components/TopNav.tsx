@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, FileText, Printer, X } from 'lucide-react';
 import { DashboardView } from './Sidebar';
 import { DESTINATION_CATALOG } from '../services/destinationService';
+import { INDIA_DESTINATIONS } from '../services/indiaDestinationService';
 import { TOURISM_EVENTS } from '../services/eventService';
 
 interface TopNavProps {
@@ -15,6 +16,7 @@ export const TopNav: React.FC<TopNavProps> = ({ currentView, onSelectView }) => 
 
   const navLinks: { id: DashboardView; label: string }[] = [
     { id: 'overview', label: 'Overview Cockpit' },
+    { id: 'india', label: 'India Discovery' },
     { id: 'map', label: 'Spatial Map' },
     { id: 'predictive', label: 'Predictive Trends' },
     { id: 'weather', label: 'Weather Intel' },
@@ -33,6 +35,8 @@ export const TopNav: React.FC<TopNavProps> = ({ currentView, onSelectView }) => 
       },
       summary: {
         trackedDestinations: DESTINATION_CATALOG.length,
+        indiaVerifiedDestinations: INDIA_DESTINATIONS.filter((d) => d.isVerified).length,
+        indiaTotalDestinations: INDIA_DESTINATIONS.length,
         trendingDestinations: DESTINATION_CATALOG.filter((d) => d.isTrending).length,
         trackedEvents: TOURISM_EVENTS.length,
       },
@@ -128,7 +132,8 @@ export const TopNav: React.FC<TopNavProps> = ({ currentView, onSelectView }) => 
                 Download verified tourism intelligence summary incorporating:
               </p>
               <ul className="list-disc pl-5 space-y-1 text-[#B69AE8]">
-                <li>{DESTINATION_CATALOG.length} GO TRENDS destination catalog entries and seasonal suitability matrices</li>
+                <li>{DESTINATION_CATALOG.length} GO TRENDS global catalog hubs and seasonal suitability matrices</li>
+                <li>{INDIA_DESTINATIONS.length} India destinations across 28 states &amp; 8 Union Territories</li>
                 <li>{TOURISM_EVENTS.length} tracked events with modelled surge multipliers</li>
                 <li>Explicit data provenance and static-vs-live disclaimers</li>
               </ul>

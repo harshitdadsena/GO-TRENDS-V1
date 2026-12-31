@@ -121,3 +121,66 @@ export const TOURISM_EVENTS: TourismEvent[] = [
     description: 'Southern Hemisphere ski kickoff with lakeside concerts and street food.',
   },
 ];
+
+export type EventMatchScope = 'local' | 'regional' | 'none';
+
+export interface ActiveLocationEventFilterResult {
+  events: TourismEvent[];
+  scope: EventMatchScope;
+}
+
+/**
+ * Filters catalog events strictly for an active location.
+ * Returns local matches first (exact catalog ID or city name), then regional
+ * matches (matching admin1/state or country) clearly tagged as 'regional', or
+ * an empty list with scope 'none' when no tracked events match.
+ */
+export function filterEventsForActiveLocation(
+  events: TourismEvent[],
+  location: {
+    name: string;
+    admin1?: string;
+    country: string;
+    catalogDestinationId?: string;
+  }
+): ActiveLocationEventFilterResult {
+  const nameLower = location.name.trim().toLowerCase();
+  const adminLower = (location.admin1 || '').trim().toLowerCase();
+  const countryLower = location.country.trim().toLowerCase();
+
+  // 1. Exact local matches (catalog destination ID or destination name + country)
+  const localMatches = events.filter((ev) => {
+    if (location.catalogDestinationId && ev.destinationId === location.catalogDestinationId) {
+      return true;
+    }
+    const evDest = ev.destinationName.trim().toLowerCase();
+    const evCountry = ev.country.trim().toLowerCase();
+    if (nameLower && evDest === nameLower && (!countryLower || evCountry === countryLower)) {
+      return true;
+    }
+    return false;
+  });
+
+  if (localMatches.length > 0) {
+    return { events: localMatches, scope: 'local' };
+  }
+
+  // 2. Regional matches (same state/region in same country, or same country)
+  const regionalMatches = events.filter((ev) => {
+    const evRegion = ev.stateOrRegion.trim().toLowerCase();
+    const evCountry = ev.country.trim().toLowerCase();
+    if (countryLower && evCountry !== countryLower) {
+      return false;
+    }
+    if (adminLower && (evRegion === adminLower || adminLower.includes(evRegion) || evRegion.includes(adminLower))) {
+      return true;
+    }
+    return Boolean(countryLower && evCountry === countryLower);
+  });
+
+  if (regionalMatches.length > 0) {
+    return { events: regionalMatches, scope: 'regional' };
+  }
+
+  return { events: [], scope: 'none' };
+}

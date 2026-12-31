@@ -8,15 +8,29 @@ export interface TrendObservationPoint {
   value: number; // Normalized 0-100 scale
 }
 
+export interface SearchTrendsLocationParams {
+  name: string;
+  admin1?: string;
+  country?: string;
+  latitude?: number;
+  longitude?: number;
+  catalogDestinationId?: string;
+  timeframe?: string;
+}
+
 export interface SearchTrendsResult {
-  destinationId: string;
+  locationKey: string;
+  destinationId: string | null;
   destinationName: string;
+  admin1?: string;
+  country?: string;
   keyword: string;
   timeframe: string;
   provider: 'Google Trends (SerpApi)' | 'None (Live Provider Not Configured)';
   status: 'live' | 'cached' | 'unavailable' | 'error';
   isLiveData: boolean;
   isCached: boolean;
+  isCatalogLocation: boolean;
   retrievedAt: string;
   currentScore: number | null; // 0-100 normalized latest observation
   historicalAverage: number | null; // 0-100 normalized mean of prior observations
@@ -30,7 +44,7 @@ export interface SearchTrendsResult {
     searchGrowthYoY: string;
     historicalVisitorIndex: number;
     provenance: 'GO TRENDS destination catalog benchmark (static curated value, NOT live Google Trends data)';
-  };
+  } | null;
 }
 
 const TRENDS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
@@ -66,7 +80,6 @@ function normalizeTo100(rawPoints: Array<{ date: string; raw: number }>): TrendO
   if (maxVal <= 0) {
     return rawPoints.map((p) => ({ date: p.date, value: 0 }));
   }
-  // If provider already returns 0-100 Google Trends normalized index, preserve scale; otherwise normalize to 0-100
   const scale = maxVal <= 100 ? 1 : 100 / maxVal;
   return rawPoints.map((p) => ({
     date: p.date,
@@ -74,49 +87,108 @@ function normalizeTo100(rawPoints: Array<{ date: string; raw: number }>): TrendO
   }));
 }
 
+function buildSearchKeyword(name: string, admin1?: string, country?: string, isCatalog?: boolean): string {
+  if (isCatalog) {
+    return `${name} travel`;
+  }
+  const cleanName = name.trim();
+  const cleanAdmin = (admin1 || '').trim();
+  const cleanCountry = (country || '').trim();
+  const skipAdmin =
+    !cleanAdmin ||
+    cleanAdmin.toLowerCase() === cleanName.toLowerCase() ||
+    /\b(region|prefecture|department|district)\b/i.test(cleanAdmin);
+
+  const parts = [cleanName];
+  if (!skipAdmin) parts.push(cleanAdmin);
+  if (cleanCountry && cleanCountry.toLowerCase() !== cleanName.toLowerCase()) {
+    parts.push(cleanCountry);
+  }
+  parts.push('travel');
+  return parts.join(' ');
+}
+
+function buildLocationKey(params: {
+  catalogId?: string;
+  name: string;
+  admin1?: string;
+  country?: string;
+  timeframe: string;
+}): string {
+  return [
+    params.catalogId || 'ext',
+    params.name.trim().toLowerCase(),
+    (params.admin1 || '').trim().toLowerCase(),
+    (params.country || '').trim().toLowerCase(),
+    params.timeframe,
+  ].join('|');
+}
+
 /**
- * Retrieves search-interest data for a destination using SerpApi's supported Google Trends API
- * when SERPAPI_API_KEY is configured on the server. Never scrapes Google Trends directly and
- * never disguises static catalog benchmarks as live Google Trends observations.
+ * Retrieves location-specific search-interest data using SerpApi's Google Trends API
+ * when SERPAPI_API_KEY is configured on the server. Works for both catalog destinations
+ * and external geocoded locations without ever substituting another city's data.
  */
-export async function fetchSearchTrendsForDestination(
-  destinationId: string,
-  timeframe: string = 'today 12-m'
+export async function fetchSearchTrendsForLocation(
+  params: SearchTrendsLocationParams
 ): Promise<SearchTrendsResult> {
-  const destination = DESTINATION_CATALOG.find((d) => d.id === destinationId);
-  if (!destination) {
+  const catalogDestination = params.catalogDestinationId
+    ? DESTINATION_CATALOG.find((d) => d.id === params.catalogDestinationId)
+    : undefined;
+
+  const allowedTimeframes = new Set(['today 12-m', 'today 3-m', 'today 5-y', 'today 1-m']);
+  const safeTimeframe = params.timeframe && allowedTimeframes.has(params.timeframe)
+    ? params.timeframe
+    : 'today 12-m';
+
+  const resolvedName = catalogDestination ? catalogDestination.name : params.name.trim();
+  const resolvedAdmin1 = catalogDestination
+    ? params.admin1?.trim() || catalogDestination.state
+    : params.admin1?.trim() || undefined;
+  const resolvedCountry = catalogDestination
+    ? params.country?.trim() || catalogDestination.country
+    : params.country?.trim() || undefined;
+
+  const locationKey = buildLocationKey({
+    catalogId: catalogDestination?.id,
+    name: resolvedName,
+    admin1: resolvedAdmin1,
+    country: resolvedCountry,
+    timeframe: safeTimeframe,
+  });
+
+  if (!resolvedName) {
     return {
-      destinationId,
-      destinationName: destinationId,
-      keyword: destinationId,
-      timeframe,
+      locationKey,
+      destinationId: null,
+      destinationName: '',
+      timeframe: safeTimeframe,
+      keyword: '',
       provider: 'None (Live Provider Not Configured)',
       status: 'unavailable',
       isLiveData: false,
       isCached: false,
+      isCatalogLocation: false,
       retrievedAt: new Date().toISOString(),
       currentScore: null,
       historicalAverage: null,
       changePercent: null,
       historicalSeries: [],
       currentSeries: [],
-      reason: 'Destination is not in the GO TRENDS catalog.',
-      limitations: ['No destination catalog record exists for this ID.'],
-      catalogBenchmark: {
-        searchInterestIndex: 0,
-        searchGrowthYoY: 'Unavailable',
-        historicalVisitorIndex: 0,
-        provenance:
-          'GO TRENDS destination catalog benchmark (static curated value, NOT live Google Trends data)',
-      },
+      reason: 'Location-specific data currently unavailable. No valid location name was supplied.',
+      limitations: ['A valid location name is required to query search trends.'],
+      catalogBenchmark: null,
     };
   }
 
-  const allowedTimeframes = new Set(['today 12-m', 'today 3-m', 'today 5-y', 'today 1-m']);
-  const safeTimeframe = allowedTimeframes.has(timeframe) ? timeframe : 'today 12-m';
-  const keyword = `${destination.name} travel`;
-  const cacheKey = `${destination.id}|${safeTimeframe}`;
-  const cached = trendsCache.get(cacheKey);
+  const keyword = buildSearchKeyword(
+    resolvedName,
+    resolvedAdmin1,
+    resolvedCountry,
+    Boolean(catalogDestination)
+  );
+
+  const cached = trendsCache.get(locationKey);
   if (cached && Date.now() - cached.ts < TRENDS_CACHE_TTL_MS) {
     return {
       ...cached.data,
@@ -128,14 +200,18 @@ export async function fetchSearchTrendsForDestination(
   const apiKey = getSerpApiKey();
   if (!apiKey) {
     return {
-      destinationId: destination.id,
-      destinationName: destination.name,
+      locationKey,
+      destinationId: catalogDestination?.id ?? null,
+      destinationName: resolvedName,
+      admin1: resolvedAdmin1,
+      country: resolvedCountry,
       keyword,
       timeframe: safeTimeframe,
       provider: 'None (Live Provider Not Configured)',
       status: 'unavailable',
       isLiveData: false,
       isCached: false,
+      isCatalogLocation: Boolean(catalogDestination),
       retrievedAt: new Date().toISOString(),
       currentScore: null,
       historicalAverage: null,
@@ -143,12 +219,17 @@ export async function fetchSearchTrendsForDestination(
       historicalSeries: [],
       currentSeries: [],
       reason:
-        'Live Google Trends provider is not configured. Set SERPAPI_API_KEY in server environment secrets to enable live Google Trends observations.',
-      limitations: [
-        'Static destination catalog benchmarks are kept strictly separate from live Google Trends data.',
-        'Direct scraping of Google Trends is intentionally avoided for terms compliance and reliability.',
-      ],
-      catalogBenchmark: buildCatalogBenchmark(destination),
+        'Location-specific data currently unavailable. Live Google Trends provider is not configured (set SERPAPI_API_KEY on the server to enable live Google Trends observations).',
+      limitations: catalogDestination
+        ? [
+            'Static destination catalog benchmarks are kept strictly separate from live Google Trends data.',
+            'Direct scraping of Google Trends is intentionally avoided for reliability and compliance.',
+          ]
+        : [
+            'This location is outside the GO TRENDS static catalog, so no static benchmark exists.',
+            'No other destination data is ever substituted when location-specific trends are unavailable.',
+          ],
+      catalogBenchmark: catalogDestination ? buildCatalogBenchmark(catalogDestination) : null,
     };
   }
 
@@ -187,28 +268,31 @@ export async function fetchSearchTrendsForDestination(
 
     if (rawPoints.length === 0) {
       return {
-        destinationId: destination.id,
-        destinationName: destination.name,
+        locationKey,
+        destinationId: catalogDestination?.id ?? null,
+        destinationName: resolvedName,
+        admin1: resolvedAdmin1,
+        country: resolvedCountry,
         keyword,
         timeframe: safeTimeframe,
         provider: 'Google Trends (SerpApi)',
         status: 'unavailable',
         isLiveData: false,
         isCached: false,
+        isCatalogLocation: Boolean(catalogDestination),
         retrievedAt: new Date().toISOString(),
         currentScore: null,
         historicalAverage: null,
         changePercent: null,
         historicalSeries: [],
         currentSeries: [],
-        reason: 'Google Trends provider returned no timeline observations for this keyword/timeframe.',
+        reason: `Location-specific data currently unavailable. Google Trends returned no timeline observations for "${keyword}" (${safeTimeframe}).`,
         limitations: ['Relative 0–100 search interest varies by keyword phrasing and timeframe.'],
-        catalogBenchmark: buildCatalogBenchmark(destination),
+        catalogBenchmark: catalogDestination ? buildCatalogBenchmark(catalogDestination) : null,
       };
     }
 
     const normalized = normalizeTo100(rawPoints);
-    // Split observations cleanly into historical (earlier 75%) and current/recent (latest 25%)
     const splitIndex = Math.max(1, Math.floor(normalized.length * 0.75));
     const historicalSeries = normalized.slice(0, splitIndex);
     const currentSeries = normalized.slice(splitIndex);
@@ -222,14 +306,18 @@ export async function fetchSearchTrendsForDestination(
       histMean > 0 ? Number((((recentMean - histMean) / histMean) * 100).toFixed(1)) : null;
 
     const result: SearchTrendsResult = {
-      destinationId: destination.id,
-      destinationName: destination.name,
+      locationKey,
+      destinationId: catalogDestination?.id ?? null,
+      destinationName: resolvedName,
+      admin1: resolvedAdmin1,
+      country: resolvedCountry,
       keyword,
       timeframe: safeTimeframe,
       provider: 'Google Trends (SerpApi)',
       status: 'live',
       isLiveData: true,
       isCached: false,
+      isCatalogLocation: Boolean(catalogDestination),
       retrievedAt: new Date().toISOString(),
       currentScore: latestPoint.value,
       historicalAverage: Math.round(histMean),
@@ -237,36 +325,59 @@ export async function fetchSearchTrendsForDestination(
       historicalSeries,
       currentSeries,
       limitations: [
-        'Values are relative search interest normalized to 0–100 within the requested timeframe, not absolute search volumes or arrival counts.',
+        'Values are relative worldwide search interest normalized to 0–100 within the requested timeframe, not absolute search volumes, arrivals, or hotel occupancy.',
       ],
-      catalogBenchmark: buildCatalogBenchmark(destination),
+      catalogBenchmark: catalogDestination ? buildCatalogBenchmark(catalogDestination) : null,
     };
 
-    trendsCache.set(cacheKey, { data: result, ts: Date.now() });
+    trendsCache.set(locationKey, { data: result, ts: Date.now() });
     return result;
   } catch (err: any) {
     const message = String(err?.message || 'Unknown upstream error').slice(0, 180);
     console.error('Trends provider error (key omitted):', message);
     return {
-      destinationId: destination.id,
-      destinationName: destination.name,
+      locationKey,
+      destinationId: catalogDestination?.id ?? null,
+      destinationName: resolvedName,
+      admin1: resolvedAdmin1,
+      country: resolvedCountry,
       keyword,
       timeframe: safeTimeframe,
       provider: 'Google Trends (SerpApi)',
       status: 'error',
       isLiveData: false,
       isCached: false,
+      isCatalogLocation: Boolean(catalogDestination),
       retrievedAt: new Date().toISOString(),
       currentScore: null,
       historicalAverage: null,
       changePercent: null,
       historicalSeries: [],
       currentSeries: [],
-      reason: `Unable to retrieve live Google Trends data (${message.replace(/api_key=[^&\s]+/gi, 'api_key=[redacted]')}).`,
+      reason: `Location-specific data currently unavailable. Unable to retrieve live Google Trends (${message.replace(/api_key=[^&\s]+/gi, 'api_key=[redacted]')}).`,
       limitations: [
-        'Live provider request failed; static catalog benchmarks are NOT substituted as live search-interest observations.',
+        'Live provider request failed; no catalog benchmark or other city data is substituted as live observations.',
       ],
-      catalogBenchmark: buildCatalogBenchmark(destination),
+      catalogBenchmark: catalogDestination ? buildCatalogBenchmark(catalogDestination) : null,
     };
   }
+}
+
+/**
+ * Backward-compatible wrapper for catalog destination ID lookups.
+ */
+export async function fetchSearchTrendsForDestination(
+  destinationId: string,
+  timeframe: string = 'today 12-m'
+): Promise<SearchTrendsResult> {
+  const destination = DESTINATION_CATALOG.find((d) => d.id === destinationId);
+  return fetchSearchTrendsForLocation({
+    name: destination ? destination.name : destinationId,
+    admin1: destination?.state,
+    country: destination?.country,
+    latitude: destination?.latitude,
+    longitude: destination?.longitude,
+    catalogDestinationId: destination?.id,
+    timeframe,
+  });
 }

@@ -5,7 +5,7 @@ import { CloudSun, Sparkles, TrendingUp, Sun, ArrowUpRight } from 'lucide-react'
 
 interface DestinationGridProps {
   destinations: DestinationEntity[];
-  selectedDestination: DestinationEntity;
+  selectedDestinationId: string | null;
   onSelectDestination: (dest: DestinationEntity) => void;
   selectedSeason: TourismSeason;
   onOpenCopilot: (prompt?: string) => void;
@@ -15,7 +15,7 @@ interface DestinationGridProps {
 
 export const DestinationGrid: React.FC<DestinationGridProps> = ({
   destinations,
-  selectedDestination,
+  selectedDestinationId,
   onSelectDestination,
   selectedSeason,
   onOpenCopilot,
@@ -59,7 +59,7 @@ export const DestinationGrid: React.FC<DestinationGridProps> = ({
       ) : (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
         {destinations.map((dest) => {
-          const isSelected = selectedDestination.id === dest.id;
+          const isSelected = selectedDestinationId === dest.id;
           const isTrending = dest.isTrending;
           const seasonalScore = dest.seasonalSuitability[selectedSeason] || 80;
 

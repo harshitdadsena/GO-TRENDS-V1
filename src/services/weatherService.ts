@@ -34,6 +34,7 @@ export interface OpenMeteoDailyForecast {
 
 export interface DestinationWeatherData {
   destinationId: string;
+  locationKey: string;
   latitude: number;
   longitude: number;
   timezone?: string;
@@ -42,6 +43,7 @@ export interface DestinationWeatherData {
   daily: OpenMeteoDailyForecast[];
   isRealData: boolean;
   isCached: boolean;
+  aborted?: boolean;
   fetchedAt: string;
   error?: string;
 }
@@ -98,23 +100,49 @@ export function interpretWmoCode(code: number): {
   }
 }
 
+export function getWeatherCoordCacheKey(latitude: number, longitude: number): string {
+  return `${latitude.toFixed(4)},${longitude.toFixed(4)}`;
+}
+
 /**
- * Fetch current weather and 7-day forecast from Open-Meteo API.
- * On failure, returns isRealData: false, current: null, daily: [], and error details.
+ * Fetch current weather and 7-day forecast from Open-Meteo API by coordinates.
+ * Supports AbortSignal for cancelling stale requests on rapid location switches.
  */
 export async function fetchOpenMeteoWeather(
-  destinationId: string,
+  locationId: string,
   latitude: number,
   longitude: number,
-  forceRefresh = false
+  forceRefresh = false,
+  externalSignal?: AbortSignal
 ): Promise<DestinationWeatherData> {
-  const cacheKey = `${latitude.toFixed(3)},${longitude.toFixed(3)}`;
+  const coordKey = getWeatherCoordCacheKey(latitude, longitude);
   const now = Date.now();
 
-  if (!forceRefresh && weatherCache[cacheKey] && now - weatherCache[cacheKey].timestamp < CACHE_TTL_MS) {
+  if (externalSignal?.aborted) {
     return {
-      ...weatherCache[cacheKey].data,
-      destinationId,
+      destinationId: locationId,
+      locationKey: coordKey,
+      latitude,
+      longitude,
+      source: 'Open-Meteo API',
+      current: null,
+      daily: [],
+      isRealData: false,
+      isCached: false,
+      aborted: true,
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  if (
+    !forceRefresh &&
+    weatherCache[coordKey] &&
+    now - weatherCache[coordKey].timestamp < CACHE_TTL_MS
+  ) {
+    return {
+      ...weatherCache[coordKey].data,
+      destinationId: locationId,
+      locationKey: coordKey,
       isCached: true,
     };
   }
@@ -126,15 +154,13 @@ export async function fetchOpenMeteoWeather(
     `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,sunrise,sunset` +
     `&timezone=auto&forecast_days=7`;
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 7000);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 7000);
-    let res: Response;
-    try {
-      res = await fetch(endpoint, { signal: controller.signal });
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    const res = await fetch(endpoint, { signal: controller.signal });
 
     if (!res.ok) {
       throw new Error(`Open-Meteo returned HTTP ${res.status}`);
@@ -170,7 +196,8 @@ export async function fetchOpenMeteoWeather(
     );
 
     const weatherData: DestinationWeatherData = {
-      destinationId,
+      destinationId: locationId,
+      locationKey: coordKey,
       latitude,
       longitude,
       timezone: typeof json.timezone === 'string' ? json.timezone : undefined,
@@ -193,16 +220,33 @@ export async function fetchOpenMeteoWeather(
       fetchedAt: new Date().toISOString(),
     };
 
-    weatherCache[cacheKey] = { data: weatherData, timestamp: now };
+    weatherCache[coordKey] = { data: weatherData, timestamp: now };
     return weatherData;
   } catch (error: any) {
+    if (externalSignal?.aborted) {
+      return {
+        destinationId: locationId,
+        locationKey: coordKey,
+        latitude,
+        longitude,
+        source: 'Open-Meteo API',
+        current: null,
+        daily: [],
+        isRealData: false,
+        isCached: false,
+        aborted: true,
+        fetchedAt: new Date().toISOString(),
+      };
+    }
+
     const message =
       error?.name === 'AbortError'
         ? 'Open-Meteo request timed out.'
         : String(error?.message || 'Unable to retrieve live weather from Open-Meteo.');
-    console.warn(`Open-Meteo weather unavailable for ${destinationId}:`, message);
+    console.warn(`Open-Meteo weather unavailable for ${locationId} (${coordKey}):`, message);
     return {
-      destinationId,
+      destinationId: locationId,
+      locationKey: coordKey,
       latitude,
       longitude,
       source: 'Open-Meteo API',
@@ -213,5 +257,8 @@ export async function fetchOpenMeteoWeather(
       fetchedAt: new Date().toISOString(),
       error: message,
     };
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }

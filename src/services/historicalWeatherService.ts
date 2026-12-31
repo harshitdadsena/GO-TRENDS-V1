@@ -8,6 +8,9 @@
 
 export interface HistoricalWeatherComparison {
   destinationId: string;
+  locationKey: string;
+  latitude: number;
+  longitude: number;
   source: 'Open-Meteo Historical Archive API';
   periodStart: string;
   periodEnd: string;
@@ -17,6 +20,7 @@ export interface HistoricalWeatherComparison {
   historicalRainfallSum: number | null;
   isHistoricalRealData: boolean;
   isCached: boolean;
+  aborted?: boolean;
   fetchedAt: string;
   error?: string;
 }
@@ -25,25 +29,48 @@ const historicalCache: Record<string, { data: HistoricalWeatherComparison; times
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 export async function fetchHistoricalWeatherComparison(
-  destinationId: string,
+  locationId: string,
   latitude: number,
-  longitude: number
+  longitude: number,
+  externalSignal?: AbortSignal
 ): Promise<HistoricalWeatherComparison> {
-  const cacheKey = `hist_${latitude.toFixed(2)},${longitude.toFixed(2)}`;
+  const coordKey = `${latitude.toFixed(3)},${longitude.toFixed(3)}`;
+  const cacheKey = `hist_${coordKey}`;
   const now = Date.now();
-
-  if (historicalCache[cacheKey] && now - historicalCache[cacheKey].timestamp < CACHE_TTL_MS) {
-    return {
-      ...historicalCache[cacheKey].data,
-      destinationId,
-      isCached: true,
-    };
-  }
 
   const oneYearAgo = new Date();
   oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
   const startDate = new Date(oneYearAgo.getTime() - 15 * 86400000).toISOString().slice(0, 10);
   const endDate = new Date(oneYearAgo.getTime() + 15 * 86400000).toISOString().slice(0, 10);
+
+  if (externalSignal?.aborted) {
+    return {
+      destinationId: locationId,
+      locationKey: coordKey,
+      latitude,
+      longitude,
+      source: 'Open-Meteo Historical Archive API',
+      periodStart: startDate,
+      periodEnd: endDate,
+      daysSampled: 0,
+      historicalAvgMaxTemp: null,
+      historicalAvgMinTemp: null,
+      historicalRainfallSum: null,
+      isHistoricalRealData: false,
+      isCached: false,
+      aborted: true,
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  if (historicalCache[cacheKey] && now - historicalCache[cacheKey].timestamp < CACHE_TTL_MS) {
+    return {
+      ...historicalCache[cacheKey].data,
+      destinationId: locationId,
+      locationKey: coordKey,
+      isCached: true,
+    };
+  }
 
   const endpoint =
     `https://archive-api.open-meteo.com/v1/archive?latitude=${encodeURIComponent(String(latitude))}` +
@@ -51,15 +78,13 @@ export async function fetchHistoricalWeatherComparison(
     `&start_date=${startDate}&end_date=${endDate}` +
     `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto`;
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 7000);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 7000);
-    let res: Response;
-    try {
-      res = await fetch(endpoint, { signal: controller.signal });
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    const res = await fetch(endpoint, { signal: controller.signal });
 
     if (!res.ok) {
       throw new Error(`Archive API returned HTTP ${res.status}`);
@@ -85,7 +110,10 @@ export async function fetchHistoricalWeatherComparison(
     const rainSum = rains.reduce((a, b) => a + b, 0);
 
     const result: HistoricalWeatherComparison = {
-      destinationId,
+      destinationId: locationId,
+      locationKey: coordKey,
+      latitude,
+      longitude,
       source: 'Open-Meteo Historical Archive API',
       periodStart: startDate,
       periodEnd: endDate,
@@ -101,12 +129,35 @@ export async function fetchHistoricalWeatherComparison(
     historicalCache[cacheKey] = { data: result, timestamp: now };
     return result;
   } catch (err: any) {
+    if (externalSignal?.aborted) {
+      return {
+        destinationId: locationId,
+        locationKey: coordKey,
+        latitude,
+        longitude,
+        source: 'Open-Meteo Historical Archive API',
+        periodStart: startDate,
+        periodEnd: endDate,
+        daysSampled: 0,
+        historicalAvgMaxTemp: null,
+        historicalAvgMinTemp: null,
+        historicalRainfallSum: null,
+        isHistoricalRealData: false,
+        isCached: false,
+        aborted: true,
+        fetchedAt: new Date().toISOString(),
+      };
+    }
+
     const message =
       err?.name === 'AbortError'
         ? 'Historical archive request timed out.'
         : String(err?.message || 'Unable to load historical weather records.');
     return {
-      destinationId,
+      destinationId: locationId,
+      locationKey: coordKey,
+      latitude,
+      longitude,
       source: 'Open-Meteo Historical Archive API',
       periodStart: startDate,
       periodEnd: endDate,
@@ -119,5 +170,8 @@ export async function fetchHistoricalWeatherComparison(
       fetchedAt: new Date().toISOString(),
       error: message,
     };
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }

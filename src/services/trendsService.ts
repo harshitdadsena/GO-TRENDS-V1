@@ -5,7 +5,7 @@ import { TOURISM_EVENTS } from './eventService';
 export interface WeatherSuitabilityBreakdown {
   score: number | null; // 0 - 100, null when live weather is unavailable
   verdict: 'Optimal' | 'Favorable' | 'Moderate' | 'Adverse' | 'Unavailable';
-  categoryEvaluated: DestinationCategory;
+  categoryEvaluated: DestinationCategory | 'General Outdoor';
   tempScore: number | null;
   precipitationScore: number | null;
   windScore: number | null;
@@ -61,7 +61,7 @@ export interface ExplainableTrendScore {
  * Returns score: null / verdict: 'Unavailable' when live weather data is missing.
  */
 export function calculateWeatherSuitability(
-  category: DestinationCategory,
+  category: DestinationCategory | 'General Outdoor',
   weather: DestinationWeatherData | null
 ): WeatherSuitabilityBreakdown {
   if (!weather || !weather.isRealData || !weather.current) {

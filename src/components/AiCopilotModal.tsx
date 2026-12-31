@@ -1,5 +1,10 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { DestinationEntity, TourismSeason } from '../services/destinationService';
+import {
+  ActiveLocation,
+  formatActiveLocationLabel,
+  getActiveLocationKey,
+} from '../types/location';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import {
   Sparkles,
@@ -29,7 +34,8 @@ interface GroundingSource {
 interface AiCopilotModalProps {
   isOpen: boolean;
   onClose: () => void;
-  selectedDestination: DestinationEntity;
+  activeLocation: ActiveLocation;
+  catalogDestination: DestinationEntity | null;
   selectedSeason?: TourismSeason;
   initialPrompt?: string;
   onConsumeInitialPrompt?: () => void;
@@ -83,7 +89,8 @@ function saveMessages(messages: Message[]): void {
 export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   isOpen,
   onClose,
-  selectedDestination,
+  activeLocation,
+  catalogDestination,
   selectedSeason = 'Spring',
   initialPrompt,
   onConsumeInitialPrompt,
@@ -91,8 +98,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   const [messages, setMessages] = useState<Message[]>(() => loadSavedMessages());
   const [input, setInput] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [loadingStage, setLoadingStage] = useState<string>('Fetching live weather & catalog data...');
+  const [loadingStage, setLoadingStage] = useState<string>('Fetching live weather & location data...');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const locationKey = getActiveLocationKey(activeLocation);
+  const locationLabel = formatActiveLocationLabel(activeLocation);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -110,17 +120,25 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
   // Dynamic, context-aware suggested prompts
   const suggestionChips = useMemo(() => {
+    if (!catalogDestination) {
+      return [
+        `What is the current weather and 7-day forecast in my selected destination?`,
+        `What is the best season to visit ${activeLocation.name} and what data is unavailable?`,
+        `What are the current weather-related travel risks for this location?`,
+        `Compare the tourism potential of my selected location with Kyoto.`,
+      ];
+    }
     const comparisonTarget =
-      selectedDestination.id === 'kyoto' ? 'Manali' : 'Kyoto';
+      catalogDestination.id === 'kyoto' ? 'Manali' : 'Kyoto';
     return [
-      `Provide a full executive tourism briefing for ${selectedDestination.name} in ${selectedSeason}.`,
-      `What is the live weather and 7-day forecast impact for ${selectedDestination.name}?`,
-      `Compare ${selectedDestination.name} and ${comparisonTarget} for ${selectedSeason} travel.`,
+      `Provide a full executive tourism briefing for ${catalogDestination.name} in ${selectedSeason}.`,
+      `What is the current weather and 7-day forecast impact in my selected destination?`,
+      `Compare ${catalogDestination.name} and ${comparisonTarget} for ${selectedSeason} travel.`,
       `Rank the top 5 destinations for ${selectedSeason} with data provenance.`,
       `Which upcoming festivals trigger the largest modelled surge multipliers?`,
-      `What is the current weather in Tokyo and which data feeds are unavailable?`,
+      `What are the current risks for this destination?`,
     ];
-  }, [selectedDestination.id, selectedDestination.name, selectedSeason]);
+  }, [catalogDestination, activeLocation.name, selectedSeason]);
 
   // Close on Escape key
   useEffect(() => {
@@ -178,10 +196,10 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
     }
   }, [isOpen]);
 
-  const prevDestIdRef = useRef<string>(selectedDestination.id);
+  const prevLocationKeyRef = useRef<string>(locationKey);
   useEffect(() => {
-    if (prevDestIdRef.current !== selectedDestination.id) {
-      prevDestIdRef.current = selectedDestination.id;
+    if (prevLocationKeyRef.current !== locationKey) {
+      prevLocationKeyRef.current = locationKey;
       requestEpochRef.current += 1;
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -190,7 +208,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       inFlightRef.current = false;
       setIsLoading(false);
     }
-  }, [selectedDestination.id]);
+  }, [locationKey]);
 
   // Cleanup any in-flight request on unmount
   useEffect(() => {
@@ -267,7 +285,18 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         body: JSON.stringify({
           prompt: textToSend,
           history: baseHistory,
-          selectedDestinationId: selectedDestination.id,
+          activeLocation: {
+            id: activeLocation.id,
+            name: activeLocation.name,
+            admin1: activeLocation.admin1,
+            district: activeLocation.district,
+            country: activeLocation.country,
+            latitude: activeLocation.latitude,
+            longitude: activeLocation.longitude,
+            source: activeLocation.source,
+            catalogDestinationId: activeLocation.catalogDestinationId,
+            indiaDestinationId: activeLocation.indiaDestinationId,
+          },
           selectedSeason,
         }),
       });
@@ -457,7 +486,8 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-[#9A92B0] truncate">
-                Context: <span className="text-[#E6E0F5] font-medium">{selectedDestination.name}, {selectedDestination.country}</span> · {selectedSeason}
+                Context: <span className="text-[#E6E0F5] font-medium">{locationLabel}</span> · {selectedSeason}
+                {!catalogDestination ? ' · Geocoded (External)' : ''}
               </p>
             </div>
           </div>
@@ -501,7 +531,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                     Ask about live <span className="text-[#C7F36B]">Open-Meteo weather &amp; 7-day forecasts</span>, destination comparisons, seasonal suitability, festival demand surges, or Trend Score drivers for all 12 tracked hubs.
                   </p>
                   <p className="text-[11px] text-[#9A92B0]">
-                    Active focus: <strong className="text-[#F3F1FA]">{selectedDestination.name}</strong> ({selectedDestination.primaryCategory} · Rank #{selectedDestination.rank} · {selectedSeason}). I remember follow-up questions throughout the conversation.
+                    Active focus: <strong className="text-[#F3F1FA]">{locationLabel}</strong>{' '}
+                    {catalogDestination
+                      ? `(${catalogDestination.primaryCategory} · Rank #${catalogDestination.rank} · ${selectedSeason})`
+                      : `(${activeLocation.latitude.toFixed(3)}°, ${activeLocation.longitude.toFixed(3)}° · External geocoded location · ${selectedSeason})`}
+                    . I remember follow-up questions throughout the conversation.
                   </p>
                 </div>
               </div>
@@ -669,7 +703,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               maxLength={2000}
-              placeholder={`Ask about ${selectedDestination.name}, compare destinations, or check live weather...`}
+              placeholder={`Ask about ${activeLocation.name}, compare destinations, or check live weather...`}
               className="flex-1 resize-none max-h-28 bg-[#1A1426] border border-[rgba(182,154,232,0.25)] focus:border-[#C7F36B] text-xs text-[#F3F1FA] placeholder-[#8E87A2] rounded-xl px-3.5 py-2.5 outline-none transition-colors leading-relaxed"
             />
             {isLoading ? (

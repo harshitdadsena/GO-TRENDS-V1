@@ -6,13 +6,20 @@ import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
   buildTourismGrounding,
+  validateActiveLocation,
   type ChatHistoryTurn,
 } from './server/copilotGrounding.ts';
 import {
+  fetchSearchTrendsForLocation,
   fetchSearchTrendsForDestination,
   getTrendsProviderName,
   isLiveTrendsConfigured,
 } from './server/trendsProvider.ts';
+import {
+  getIndiaStatesPayload,
+  queryIndiaDestinations,
+  discoverLiveDestinationsForState,
+} from './server/indiaDataService.ts';
 
 dotenv.config();
 
@@ -21,7 +28,11 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const COPILOT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
+const DEFAULT_COPILOT_MODEL = 'gemini-3.1-flash-lite';
+const rawConfiguredModel = process.env.GEMINI_MODEL?.trim() || '';
+const COPILOT_MODEL = /^gemini-[a-z0-9.-]+$/i.test(rawConfiguredModel)
+  ? rawConfiguredModel
+  : DEFAULT_COPILOT_MODEL;
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_PROMPT_LENGTH = 2000;
 const MAX_HISTORY_TURNS = 16;
@@ -206,7 +217,77 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// India States & Union Territories metadata + verified destination counts
+app.get('/api/india/states', (_req, res) => {
+  return res.json(getIndiaStatesPayload());
+});
+
+// India Destinations query endpoint (paginated, state/category/query/verified filters)
+app.get('/api/india/destinations', (req, res) => {
+  const state =
+    typeof req.query.state === 'string' ? req.query.state.trim().slice(0, 64) : undefined;
+  const category =
+    typeof req.query.category === 'string' ? req.query.category.trim().slice(0, 64) : undefined;
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : undefined;
+  const verifiedOnly =
+    req.query.verifiedOnly === 'true' || req.query.verifiedOnly === '1';
+
+  const rawPage = typeof req.query.page === 'string' ? Number(req.query.page) : 1;
+  const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 50;
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(500, Math.floor(rawLimit)) : 50;
+
+  return res.json(
+    queryIndiaDestinations({
+      state,
+      category,
+      q,
+      verifiedOnly,
+      page,
+      limit,
+    })
+  );
+});
+
+// On-demand live discovery for an Indian state/UT (Wikipedia Geosearch / Overpass API; tagged unverified)
+app.get('/api/india/discover', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const rateCheck = checkRateLimit(clientIp);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+    return res.status(429).json({
+      error: `Too many requests. Please wait ${rateCheck.retryAfterSec}s.`,
+      code: 'RATE_LIMITED',
+    });
+  }
+
+  const state = typeof req.query.state === 'string' ? req.query.state.trim().slice(0, 64) : '';
+  if (!state) {
+    return res.status(400).json({
+      error: 'A valid state code or name query parameter is required.',
+      code: 'MISSING_STATE',
+    });
+  }
+
+  try {
+    const payload = await discoverLiveDestinationsForState(state);
+    return res.json(payload);
+  } catch (err: any) {
+    const msg = String(err?.message || 'Unable to discover destinations for this state.');
+    if (msg.toLowerCase().includes('unknown indian state')) {
+      return res.status(400).json({ error: msg, code: 'UNKNOWN_STATE' });
+    }
+    console.error('India /api/india/discover error:', msg);
+    return res.status(502).json({
+      error: 'Live destination discovery failed right now. Please try again later.',
+      code: 'DISCOVERY_ERROR',
+    });
+  }
+});
+
 // Search Trends endpoint (Google Trends via SerpApi when SERPAPI_API_KEY is configured)
+// Supports both catalog destinations and external geocoded locations.
 app.get('/api/trends', async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
   const rateCheck = checkRateLimit(clientIp);
@@ -218,19 +299,58 @@ app.get('/api/trends', async (req, res) => {
     });
   }
 
-  const destinationId =
-    typeof req.query.destinationId === 'string' ? req.query.destinationId.trim().slice(0, 64) : '';
   const timeframe =
     typeof req.query.timeframe === 'string' ? req.query.timeframe.trim().slice(0, 24) : 'today 12-m';
+  const name =
+    typeof req.query.name === 'string' ? req.query.name.trim().slice(0, 120) : '';
+  const admin1 =
+    typeof req.query.admin1 === 'string' ? req.query.admin1.trim().slice(0, 120) : undefined;
+  const country =
+    typeof req.query.country === 'string' ? req.query.country.trim().slice(0, 120) : undefined;
+  const catalogDestinationId =
+    typeof req.query.catalogDestinationId === 'string'
+      ? req.query.catalogDestinationId.trim().slice(0, 64)
+      : undefined;
+  const legacyDestinationId =
+    typeof req.query.destinationId === 'string'
+      ? req.query.destinationId.trim().slice(0, 64)
+      : '';
 
-  if (!destinationId) {
+  const rawLat = req.query.latitude;
+  const rawLon = req.query.longitude;
+  const latitude = typeof rawLat === 'string' && rawLat !== '' ? Number(rawLat) : undefined;
+  const longitude = typeof rawLon === 'string' && rawLon !== '' ? Number(rawLon) : undefined;
+
+  if (!name && !legacyDestinationId && !catalogDestinationId) {
     return res.status(400).json({
-      error: 'destinationId query parameter is required.',
-      code: 'MISSING_DESTINATION_ID',
+      error: 'A location name or catalogDestinationId query parameter is required.',
+      code: 'MISSING_LOCATION',
     });
   }
 
-  const result = await fetchSearchTrendsForDestination(destinationId, timeframe);
+  if (
+    (latitude !== undefined && (!Number.isFinite(latitude) || latitude < -90 || latitude > 90)) ||
+    (longitude !== undefined && (!Number.isFinite(longitude) || longitude < -180 || longitude > 180))
+  ) {
+    return res.status(400).json({
+      error: 'Invalid latitude or longitude coordinates.',
+      code: 'INVALID_COORDINATES',
+    });
+  }
+
+  const result =
+    !name && legacyDestinationId
+      ? await fetchSearchTrendsForDestination(legacyDestinationId, timeframe)
+      : await fetchSearchTrendsForLocation({
+          name,
+          admin1,
+          country,
+          latitude,
+          longitude,
+          catalogDestinationId: catalogDestinationId || undefined,
+          timeframe,
+        });
+
   return res.json(result);
 });
 
@@ -278,6 +398,16 @@ app.post('/api/chat', async (req, res) => {
   }
 
   const history = sanitizeHistory((req.body as any).history);
+  const rawActiveLocation = (req.body as any).activeLocation;
+  const activeLocation = rawActiveLocation ? validateActiveLocation(rawActiveLocation) : null;
+
+  if (rawActiveLocation !== undefined && rawActiveLocation !== null && !activeLocation) {
+    return res.status(400).json({
+      error: 'Invalid activeLocation payload. A valid name and numeric coordinates are required.',
+      code: 'INVALID_ACTIVE_LOCATION',
+    });
+  }
+
   const selectedDestinationId =
     typeof (req.body as any).selectedDestinationId === 'string'
       ? (req.body as any).selectedDestinationId.trim().slice(0, 64)
@@ -287,10 +417,11 @@ app.post('/api/chat', async (req, res) => {
   const selectedSeason = (req.body as any).selectedSeason;
 
   try {
-    // Ground every answer in real Open-Meteo APIs, catalog datasets, events, and trend score model
+    // Ground every answer in real Open-Meteo APIs, validated activeLocation, catalog datasets, events, and trend model
     const grounding = await buildTourismGrounding({
       prompt,
       history,
+      activeLocation,
       selectedDestinationId,
       selectedSeason,
     });

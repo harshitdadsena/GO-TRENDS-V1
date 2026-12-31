@@ -1,8 +1,17 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { DestinationEntity } from '../services/destinationService';
 import { DestinationWeatherData, fetchOpenMeteoWeather } from '../services/weatherService';
-import { fetchHistoricalWeatherComparison, HistoricalWeatherComparison } from '../services/historicalWeatherService';
+import {
+  fetchHistoricalWeatherComparison,
+  HistoricalWeatherComparison,
+} from '../services/historicalWeatherService';
 import { calculateWeatherSuitability } from '../services/trendsService';
+import {
+  ActiveLocation,
+  formatActiveLocationLabel,
+  getActiveLocationKey,
+  locationFromCatalogDestination,
+} from '../types/location';
 import {
   CloudSun,
   Sun,
@@ -18,55 +27,106 @@ import {
 } from 'lucide-react';
 
 interface WeatherWidgetProps {
-  destination: DestinationEntity;
+  activeLocation: ActiveLocation;
   allDestinations: DestinationEntity[];
-  onSelectDestination: (dest: DestinationEntity) => void;
+  onSelectLocation: (loc: ActiveLocation) => void;
   onOpenCopilot: (prompt?: string) => void;
+  showSelector?: boolean;
 }
 
 export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
-  destination,
+  activeLocation,
   allDestinations,
-  onSelectDestination,
+  onSelectLocation,
   onOpenCopilot,
+  showSelector = true,
 }) => {
   const [weatherData, setWeatherData] = useState<DestinationWeatherData | null>(null);
   const [histComparison, setHistComparison] = useState<HistoricalWeatherComparison | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadedForKey, setLoadedForKey] = useState<string>('');
 
-  const loadWeather = useCallback(async (forceRefresh = false) => {
-    setIsLoading(true);
-    const [w, h] = await Promise.all([
-      fetchOpenMeteoWeather(destination.id, destination.latitude, destination.longitude, forceRefresh),
-      fetchHistoricalWeatherComparison(destination.id, destination.latitude, destination.longitude),
-    ]);
-    return { w, h };
-  }, [destination.id, destination.latitude, destination.longitude]);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef<number>(0);
 
-  useEffect(() => {
-    let isCancelled = false;
-    loadWeather(false).then(({ w, h }) => {
-      if (!isCancelled) {
+  const locationKey = getActiveLocationKey(activeLocation);
+  const locationLabel = formatActiveLocationLabel(activeLocation);
+  const catalogMatch = activeLocation.catalogDestinationId
+    ? allDestinations.find((d) => d.id === activeLocation.catalogDestinationId)
+    : undefined;
+  const suitabilityCategory = catalogMatch ? catalogMatch.primaryCategory : 'General Outdoor';
+
+  const executeFetch = useCallback(
+    (forceRefresh: boolean) => {
+      abortRef.current?.abort();
+      const requestId = ++requestIdRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      // Clear previous location data immediately so stale weather never shows under a new location name
+      setIsLoading(true);
+      setWeatherData(null);
+      setHistComparison(null);
+
+      const reqKey = locationKey;
+      const locationId = activeLocation.catalogDestinationId || activeLocation.id || locationKey;
+
+      Promise.all([
+        fetchOpenMeteoWeather(
+          locationId,
+          activeLocation.latitude,
+          activeLocation.longitude,
+          forceRefresh,
+          controller.signal
+        ),
+        fetchHistoricalWeatherComparison(
+          locationId,
+          activeLocation.latitude,
+          activeLocation.longitude,
+          controller.signal
+        ),
+      ]).then(([w, h]) => {
+        if (
+          controller.signal.aborted ||
+          requestId !== requestIdRef.current ||
+          w.aborted ||
+          h.aborted
+        ) {
+          return;
+        }
         setWeatherData(w);
         setHistComparison(h);
+        setLoadedForKey(reqKey);
         setIsLoading(false);
-      }
-    });
+      });
+    },
+    [
+      locationKey,
+      activeLocation.catalogDestinationId,
+      activeLocation.id,
+      activeLocation.latitude,
+      activeLocation.longitude,
+    ]
+  );
+
+  useEffect(() => {
+    executeFetch(false);
     return () => {
-      isCancelled = true;
+      abortRef.current?.abort();
     };
-  }, [loadWeather]);
+  }, [executeFetch]);
 
   const handleRetry = () => {
-    loadWeather(true).then(({ w, h }) => {
-      setWeatherData(w);
-      setHistComparison(h);
-      setIsLoading(false);
-    });
+    executeFetch(true);
   };
 
-  const suitability = calculateWeatherSuitability(destination.primaryCategory, weatherData);
-  const hasRealCurrent = Boolean(weatherData?.isRealData && weatherData.current);
+  // Extra safety guard: only render data confirmed to belong to the current locationKey
+  const isDataFreshForLocation = loadedForKey === locationKey && !isLoading;
+  const currentWeatherData = isDataFreshForLocation ? weatherData : null;
+  const currentHistData = isDataFreshForLocation ? histComparison : null;
+
+  const suitability = calculateWeatherSuitability(suitabilityCategory, currentWeatherData);
+  const hasRealCurrent = Boolean(currentWeatherData?.isRealData && currentWeatherData.current);
 
   const renderWeatherIcon = (condition: string, className = 'w-5 h-5') => {
     const c = condition.toLowerCase();
@@ -85,63 +145,94 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
     return <CloudSun className={`${className} text-[#C7F36B]`} />;
   };
 
+  const selectValue = activeLocation.catalogDestinationId || '__external_active__';
+
   return (
     <div className="rounded-2xl plum-card p-5 shadow-xl flex flex-col justify-between h-full">
       <div>
-        {/* Header with destination switcher */}
-        <div className="flex items-center justify-between gap-2 pb-3 border-b border-[rgba(182,154,232,0.18)]">
+        {/* Header with location switcher */}
+        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 pb-3 border-b border-[rgba(182,154,232,0.18)]">
           <div className="flex items-center gap-2 min-w-0">
             <div className="w-7 h-7 rounded-lg bg-[#7655B8]/25 border border-[#B69AE8]/30 flex items-center justify-center text-[#B69AE8] shrink-0">
               <CloudSun className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold tracking-tight text-[#F3F1FA]">
-                Open-Meteo Weather Intel
-              </h3>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-semibold tracking-tight text-[#F3F1FA]">
+                  Open-Meteo Weather Intel
+                </h3>
+                {!isLoading && hasRealCurrent && (
+                  <span
+                    className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                      currentWeatherData?.isCached
+                        ? 'bg-sky-500/10 border-sky-400/30 text-sky-300'
+                        : 'bg-[#C7F36B]/10 border-[#C7F36B]/30 text-[#C7F36B]'
+                    }`}
+                  >
+                    {currentWeatherData?.isCached ? 'CACHED' : 'LIVE'}
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-[#8E87A2] truncate">
                 {isLoading
-                  ? 'Retrieving Open-Meteo observations...'
+                  ? `Retrieving Open-Meteo for ${locationLabel}...`
                   : hasRealCurrent
-                  ? `${weatherData?.isCached ? 'Cached' : 'Live'} · Observed ${weatherData?.current?.time.replace('T', ' ')}${weatherData?.timezone ? ` (${weatherData.timezone})` : ''}`
-                  : 'Open-Meteo unavailable'}
+                  ? `${currentWeatherData?.isCached ? 'Cached' : 'Live'} · Observed ${currentWeatherData?.current?.time.replace('T', ' ')}${currentWeatherData?.timezone ? ` (${currentWeatherData.timezone})` : ''}`
+                  : `Open-Meteo unavailable for ${activeLocation.name}`}
               </p>
             </div>
           </div>
 
-          <select
-            value={destination.id}
-            onChange={(e) => {
-              const found = allDestinations.find((d) => d.id === e.target.value);
-              if (found) onSelectDestination(found);
-            }}
-            className="text-xs bg-[#251D33] border border-[rgba(182,154,232,0.25)] text-[#F3F1FA] rounded-lg px-2.5 py-1 outline-none focus:border-[#C7F36B]"
-          >
-            {allDestinations.map((d) => (
-              <option key={d.id} value={d.id} className="bg-[#21182F]">
-                {d.name} ({d.state})
-              </option>
-            ))}
-          </select>
+          {showSelector && (
+            <select
+              aria-label="Select weather location"
+              value={selectValue}
+              onChange={(e) => {
+                if (e.target.value === '__external_active__') return;
+                const found = allDestinations.find((d) => d.id === e.target.value);
+                if (found) onSelectLocation(locationFromCatalogDestination(found));
+              }}
+              className="text-xs bg-[#251D33] border border-[rgba(182,154,232,0.25)] text-[#F3F1FA] rounded-lg px-2.5 py-1 outline-none focus:border-[#C7F36B] max-w-[200px]"
+            >
+              {!activeLocation.catalogDestinationId && (
+                <option value="__external_active__" className="bg-[#21182F]">
+                  {activeLocation.name} ({activeLocation.country || 'External'})
+                </option>
+              )}
+              {allDestinations.map((d) => (
+                <option key={d.id} value={d.id} className="bg-[#21182F]">
+                  {d.name} ({d.state})
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {/* Loading State */}
-        {isLoading ? (
-          <div className="py-10 text-center text-xs text-[#BCB5CE]">
-            Fetching current conditions and 7-day forecast from Open-Meteo...
+        {isLoading || !isDataFreshForLocation ? (
+          <div className="py-10 text-center text-xs text-[#BCB5CE] space-y-1">
+            <p>Fetching current conditions and 7-day forecast for {locationLabel}...</p>
+            <p className="text-[10px] font-mono text-[#8E87A2]">
+              {activeLocation.latitude.toFixed(4)}°, {activeLocation.longitude.toFixed(4)}°
+            </p>
           </div>
-        ) : !hasRealCurrent || !weatherData?.current ? (
+        ) : !hasRealCurrent || !currentWeatherData?.current ? (
           /* Honest Unavailable State (No fabricated weather) */
           <div className="my-5 p-4 rounded-xl bg-[#321B2E]/80 border border-amber-400/30 text-xs space-y-2.5">
             <div className="flex items-start gap-2 text-amber-200">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div>
-                <p className="font-semibold">Live weather unavailable from Open-Meteo</p>
+                <p className="font-semibold">
+                  Live weather unavailable for {locationLabel}
+                </p>
                 <p className="text-[11px] text-amber-100/80 mt-0.5">
-                  {weatherData?.error || 'Could not retrieve observations. Simulated weather is intentionally never shown as live data.'}
+                  {currentWeatherData?.error ||
+                    'Could not retrieve observations from Open-Meteo. Previous location weather is never shown as a substitute.'}
                 </p>
               </div>
             </div>
             <button
+              type="button"
               onClick={handleRetry}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#251D33] border border-[rgba(182,154,232,0.3)] text-[#F3F1FA] hover:border-[#C7F36B] transition-colors text-[11px] font-semibold"
             >
@@ -152,26 +243,29 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
         ) : (
           <>
             {/* Current Weather Main Display */}
-            <div className="flex items-center justify-between py-4">
-              <div>
+            <div className="flex items-center justify-between py-4 gap-3">
+              <div className="min-w-0">
                 <div className="flex items-baseline gap-1.5">
                   <span className="text-4xl font-bold font-mono tracking-tighter text-[#F3F1FA]">
-                    {weatherData.current.temperature}
+                    {currentWeatherData.current.temperature}
                   </span>
                   <span className="text-xl font-bold text-[#B69AE8]">°C</span>
                   <span className="text-xs text-[#8E87A2] ml-1">
-                    (Feels like {weatherData.current.apparentTemperature}°C)
+                    (Feels like {currentWeatherData.current.apparentTemperature}°C)
                   </span>
                 </div>
-                <p className="text-xs font-semibold text-[#C7F36B] mt-1 flex items-center gap-2">
-                  <span>{weatherData.current.weatherCondition}</span>
+                <p className="text-xs font-semibold text-[#C7F36B] mt-1 flex items-center gap-2 flex-wrap">
+                  <span>{currentWeatherData.current.weatherCondition}</span>
                   <span className="text-[#8E87A2]">·</span>
-                  <span className="text-[#BCB5CE]">{destination.name}, {destination.country}</span>
+                  <span className="text-[#BCB5CE]">{locationLabel}</span>
+                </p>
+                <p className="text-[10px] font-mono text-[#7D7593] mt-0.5">
+                  Coords: {activeLocation.latitude.toFixed(4)}°, {activeLocation.longitude.toFixed(4)}°
                 </p>
               </div>
 
-              <div className="p-3 rounded-xl bg-[#2B203D] border border-[rgba(182,154,232,0.2)] flex items-center justify-center shadow-inner">
-                {renderWeatherIcon(weatherData.current.weatherCondition, 'w-8 h-8')}
+              <div className="p-3 rounded-xl bg-[#2B203D] border border-[rgba(182,154,232,0.2)] flex items-center justify-center shadow-inner shrink-0">
+                {renderWeatherIcon(currentWeatherData.current.weatherCondition, 'w-8 h-8')}
               </div>
             </div>
 
@@ -179,7 +273,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
             <div className="p-2.5 rounded-xl bg-[#251D33] border border-[rgba(182,154,232,0.2)] flex items-center justify-between gap-2 text-xs mb-3">
               <div>
                 <span className="text-[#8E87A2] block text-[10px]">
-                  {destination.primaryCategory} Suitability (Rule Index)
+                  {suitabilityCategory} Suitability (Rule Index)
                 </span>
                 <span className="font-bold text-[#C7F36B] text-xs">
                   {suitability.score !== null ? `${suitability.verdict} (${suitability.score} / 100)` : 'Unavailable'}
@@ -198,7 +292,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
                   Humidity
                 </span>
                 <p className="font-mono font-bold text-[#F3F1FA] mt-1">
-                  {weatherData.current.relativeHumidity}%
+                  {currentWeatherData.current.relativeHumidity}%
                 </p>
               </div>
               <div className="p-2 rounded-lg bg-[#251D33]/60">
@@ -207,7 +301,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
                   Wind Speed
                 </span>
                 <p className="font-mono font-bold text-[#F3F1FA] mt-1">
-                  {weatherData.current.windSpeed} km/h
+                  {currentWeatherData.current.windSpeed} km/h
                 </p>
               </div>
               <div className="p-2 rounded-lg bg-[#251D33]/60">
@@ -216,7 +310,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
                   Cloud Cover
                 </span>
                 <p className="font-mono font-bold text-[#F3F1FA] mt-1">
-                  {weatherData.current.cloudCover}%
+                  {currentWeatherData.current.cloudCover}%
                 </p>
               </div>
             </div>
@@ -228,14 +322,16 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
           <div className="flex items-center gap-1.5">
             <History className="w-3 h-3 text-[#B69AE8]" />
             <span>
-              {histComparison?.isHistoricalRealData
-                ? `Archive (${histComparison.periodStart} to ${histComparison.periodEnd})`
+              {currentHistData?.isHistoricalRealData
+                ? `Archive (${currentHistData.periodStart} to ${currentHistData.periodEnd})${currentHistData.isCached ? ' · Cached' : ''}`
                 : 'Prior-Year Open-Meteo Archive:'}
             </span>
           </div>
-          {histComparison?.isHistoricalRealData && histComparison.historicalAvgMaxTemp !== null ? (
+          {isLoading ? (
+            <span className="font-mono text-[#7D7593]">Loading...</span>
+          ) : currentHistData?.isHistoricalRealData && currentHistData.historicalAvgMaxTemp !== null ? (
             <span className="font-mono font-semibold text-[#B69AE8]">
-              Avg {histComparison.historicalAvgMinTemp}°–{histComparison.historicalAvgMaxTemp}°C · {histComparison.historicalRainfallSum}mm rain
+              Avg {currentHistData.historicalAvgMinTemp}°–{currentHistData.historicalAvgMaxTemp}°C · {currentHistData.historicalRainfallSum}mm rain
             </span>
           ) : (
             <span className="font-mono text-amber-300/90">Unavailable</span>
@@ -248,23 +344,28 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
         <div className="flex items-center justify-between text-[11px] text-[#8E87A2] mb-1.5">
           <span>
             7-Day Open-Meteo Forecast
-            {weatherData?.fetchedAt && hasRealCurrent ? (
+            {currentWeatherData?.fetchedAt && hasRealCurrent ? (
               <span className="ml-1.5 text-[10px] font-mono text-[#7D7593]">
-                ({new Date(weatherData.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})
+                ({new Date(currentWeatherData.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})
               </span>
             ) : null}
           </span>
           <button
-            onClick={() => onOpenCopilot(`Analyze the current live Open-Meteo weather and upcoming 7-day forecast suitability impact for ${destination.name}.`)}
+            type="button"
+            onClick={() =>
+              onOpenCopilot(
+                `Analyze the current live Open-Meteo weather and upcoming 7-day forecast suitability impact for ${locationLabel}.`
+              )
+            }
             className="text-[10px] text-[#C7F36B] hover:underline flex items-center gap-1"
           >
             <Sparkles className="w-2.5 h-2.5" />
             Weather AI Audit
           </button>
         </div>
-        {hasRealCurrent && weatherData?.daily.length ? (
+        {hasRealCurrent && currentWeatherData?.daily.length ? (
           <div className="grid grid-cols-7 gap-1 text-center">
-            {weatherData.daily.slice(0, 7).map((fc, i) => (
+            {currentWeatherData.daily.slice(0, 7).map((fc, i) => (
               <div key={i} className="p-1 rounded bg-[#251D33] border border-[rgba(182,154,232,0.1)]">
                 <span className="text-[9px] text-[#8E87A2] font-mono block">
                   {fc.date.slice(5)}
@@ -283,7 +384,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
           </div>
         ) : (
           <div className="text-[11px] text-[#8E87A2] py-2 text-center bg-[#251D33]/50 rounded-lg">
-            7-day forecast unavailable.
+            {isLoading ? 'Loading 7-day forecast...' : '7-day forecast unavailable.'}
           </div>
         )}
       </div>

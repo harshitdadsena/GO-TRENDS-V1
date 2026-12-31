@@ -10,10 +10,28 @@ import {
   TourismSeason,
 } from '../services/destinationService';
 import { DestinationWeatherData, fetchOpenMeteoWeather } from '../services/weatherService';
-import { computeExplainableTrendScore } from '../services/trendsService';
-import { TOURISM_EVENTS } from '../services/eventService';
+import { computeExplainableTrendScore, calculateWeatherSuitability } from '../services/trendsService';
+import { TOURISM_EVENTS, filterEventsForActiveLocation } from '../services/eventService';
 import { searchDestinationsGeocodingDetailed, GeocodingResult } from '../services/geocodingService';
 import { fetchOverpassTourismPOIs, OverpassPOI, POICategory } from '../services/overpassService';
+import {
+  ActiveLocation,
+  locationFromCatalogDestination,
+  locationFromGeocodingResult,
+  getActiveLocationKey,
+  formatActiveLocationLabel,
+} from '../types/location';
+import {
+  INDIA_BOUNDS,
+  INDIA_STATE_BY_CODE,
+} from '../data/indiaStates';
+import {
+  INDIA_DESTINATIONS,
+  IndiaDestination,
+  buildIndiaDestinationsGeoJSON,
+  findIndiaDestinationMatch,
+  indiaDestinationToActiveLocation,
+} from '../services/indiaDestinationService';
 import { filterAndRankDestinations } from '../utils/destinationSearch';
 import { HighlightText } from './HighlightText';
 import {
@@ -45,27 +63,43 @@ import {
   Info,
   Loader2,
   AlertCircle,
+  ShieldCheck,
+  AlertTriangle,
+  Globe2,
 } from 'lucide-react';
 
 interface MapLibreMapWidgetProps {
   destinations: DestinationEntity[];
-  selectedDestination: DestinationEntity;
-  onSelectDestination: (dest: DestinationEntity) => void;
+  activeLocation: ActiveLocation;
+  catalogDestination: DestinationEntity | null;
+  onSelectLocation: (loc: ActiveLocation) => void;
   selectedSeason: TourismSeason;
   onSelectSeason: (season: TourismSeason) => void;
   onOpenCopilot: (prompt?: string) => void;
   viewKey?: string;
+  selectedIndiaState?: string;
+  onSelectIndiaState?: (stateCode: string) => void;
+  indiaDestinations?: IndiaDestination[];
+  focusIndiaNonce?: number;
 }
 
 export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   destinations,
-  selectedDestination,
-  onSelectDestination,
+  activeLocation,
+  catalogDestination,
+  onSelectLocation,
   selectedSeason,
   onSelectSeason,
   onOpenCopilot,
   viewKey,
+  selectedIndiaState = 'ALL',
+  onSelectIndiaState,
+  indiaDestinations = INDIA_DESTINATIONS,
+  focusIndiaNonce = 0,
 }) => {
+  const activeLocationKey = getActiveLocationKey(activeLocation);
+  const activeLocationLabel = formatActiveLocationLabel(activeLocation);
+
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<maplibregl.Map | null>(null);
   const destinationMarkersRef = useRef<maplibregl.Marker[]>([]);
@@ -75,14 +109,28 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const geocodeAbortRef = useRef<AbortController | null>(null);
   const geocodeRequestIdRef = useRef<number>(0);
+  const weatherAbortRef = useRef<AbortController | null>(null);
+  const weatherRequestIdRef = useRef<number>(0);
+  const poiAbortRef = useRef<AbortController | null>(null);
+  const poiRequestIdRef = useRef<number>(0);
   const suppressNextGeocodeRef = useRef<boolean>(false);
-  const lastFlownDestIdRef = useRef<string>(selectedDestination.id);
+  const lastFlownLocationKeyRef = useRef<string>(activeLocationKey);
   const searchListboxId = useId();
+  const indiaDestinationsRef = useRef<IndiaDestination[]>(indiaDestinations);
+  indiaDestinationsRef.current = indiaDestinations;
+  const onSelectIndiaStateRef = useRef(onSelectIndiaState);
+  onSelectIndiaStateRef.current = onSelectIndiaState;
+  const onSelectLocationRef = useRef(onSelectLocation);
+  onSelectLocationRef.current = onSelectLocation;
+  const indiaLayersReadyRef = useRef<boolean>(false);
+  const stateBboxMapRef = useRef<Map<string, [number, number, number, number]>>(new Map());
+  const activeIndiaPopupRef = useRef<maplibregl.Popup | null>(null);
 
   // State
   const [activeCategory, setActiveCategory] = useState<'All' | DestinationCategory>('All');
   const [viewMode, setViewMode] = useState<'map' | 'list'>('map');
   const [mapDisplayMode, setMapDisplayMode] = useState<'markers' | 'heatmap'>('markers');
+  const [showIndiaLayer, setShowIndiaLayer] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [activeOptionIndex, setActiveOptionIndex] = useState<number>(-1);
@@ -92,8 +140,11 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   const [hasSearchedGeocoding, setHasSearchedGeocoding] = useState<boolean>(false);
   const [geocodeRetryNonce, setGeocodeRetryNonce] = useState<number>(0);
   const [weatherData, setWeatherData] = useState<DestinationWeatherData | null>(null);
+  const [weatherLoadedForKey, setWeatherLoadedForKey] = useState<string>('');
+  const [isLoadingWeather, setIsLoadingWeather] = useState<boolean>(true);
   const [showInfoPanel, setShowInfoPanel] = useState<boolean>(true);
   const [nearbyPOIs, setNearbyPOIs] = useState<OverpassPOI[]>([]);
+  const [poiLoadedForKey, setPoiLoadedForKey] = useState<string>('');
   const [isLoadingPOIs, setIsLoadingPOIs] = useState<boolean>(false);
   const [activePOIFilter, setActivePOIFilter] = useState<'All' | POICategory>('All');
   const [showPOILayer, setShowPOILayer] = useState<boolean>(true);
@@ -101,49 +152,160 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   const trimmedSearchQuery = searchQuery.trim();
   const hasSearchQuery = trimmedSearchQuery.length > 0;
 
-  // Fetch real Open-Meteo weather when destination changes
+  const activeWeatherData = weatherLoadedForKey === activeLocationKey ? weatherData : null;
+  const activeNearbyPOIs = poiLoadedForKey === activeLocationKey ? nearbyPOIs : [];
+
+  const matchedIndiaDestination = useMemo(() => {
+    const fromPool = indiaDestinations.find(
+      (d) =>
+        (activeLocation.indiaDestinationId && d.id === activeLocation.indiaDestinationId) ||
+        (d.name.toLowerCase() === activeLocation.name.toLowerCase() &&
+          Math.abs(d.latitude - activeLocation.latitude) < 0.05 &&
+          Math.abs(d.longitude - activeLocation.longitude) < 0.05)
+    );
+    if (fromPool) return fromPool;
+    return (
+      findIndiaDestinationMatch({
+        indiaDestinationId: activeLocation.indiaDestinationId,
+        name: activeLocation.name,
+        admin1: activeLocation.admin1,
+        latitude: activeLocation.latitude,
+        longitude: activeLocation.longitude,
+      }) ?? null
+    );
+  }, [indiaDestinations, activeLocation]);
+
+  const filteredIndiaDestinations = useMemo(() => {
+    if (!selectedIndiaState || selectedIndiaState === 'ALL') return indiaDestinations;
+    return indiaDestinations.filter((d) => d.stateCode === selectedIndiaState);
+  }, [indiaDestinations, selectedIndiaState]);
+
+  const selectedIndiaStateMeta =
+    selectedIndiaState !== 'ALL' ? INDIA_STATE_BY_CODE.get(selectedIndiaState) ?? null : null;
+
+  // Safe DOM helper to place/replace the external geocoded location marker
+  const placeExternalMarker = (map: maplibregl.Map, loc: ActiveLocation, openPopup = false) => {
+    geocodedMarkerRef.current?.remove();
+
+    const pinEl = document.createElement('div');
+    pinEl.className = 'w-7 h-7 rounded-full flex items-center justify-center shadow-lg border-2 border-white';
+    pinEl.style.background = '#B69AE8';
+    pinEl.style.color = '#111018';
+    pinEl.style.fontWeight = '800';
+    pinEl.style.fontSize = '12px';
+    pinEl.textContent = '◎';
+
+    const popupContent = document.createElement('div');
+    popupContent.style.fontFamily = 'system-ui, sans-serif';
+    popupContent.style.fontSize = '11px';
+
+    const title = document.createElement('strong');
+    title.style.color = '#F3F1FA';
+    title.style.display = 'block';
+    title.style.fontSize = '12px';
+    title.textContent = loc.name;
+    popupContent.appendChild(title);
+
+    const subtitle = document.createElement('span');
+    subtitle.style.color = '#C7F36B';
+    subtitle.style.display = 'block';
+    subtitle.textContent = [loc.admin1, loc.country].filter(Boolean).join(', ') || 'Global Location';
+    popupContent.appendChild(subtitle);
+
+    const coords = document.createElement('span');
+    coords.style.color = '#8E87A2';
+    coords.style.fontSize = '10px';
+    coords.style.display = 'block';
+    coords.style.marginTop = '3px';
+    coords.textContent = `${loc.latitude.toFixed(3)}°, ${loc.longitude.toFixed(3)}° · Open-Meteo Geocoding`;
+    popupContent.appendChild(coords);
+
+    const popup = new maplibregl.Popup({ offset: 14, closeButton: true }).setDOMContent(popupContent);
+    const marker = new maplibregl.Marker({ element: pinEl })
+      .setLngLat([loc.longitude, loc.latitude])
+      .setPopup(popup)
+      .addTo(map);
+    if (openPopup) {
+      marker.togglePopup();
+    }
+    geocodedMarkerRef.current = marker;
+  };
+
+  // Fetch real Open-Meteo weather with AbortController & race guard when activeLocation changes
   useEffect(() => {
-    let isCancelled = false;
+    weatherAbortRef.current?.abort();
+    const requestId = ++weatherRequestIdRef.current;
+    const controller = new AbortController();
+    weatherAbortRef.current = controller;
+
+    setWeatherData(null);
+    setIsLoadingWeather(true);
+
     fetchOpenMeteoWeather(
-      selectedDestination.id,
-      selectedDestination.latitude,
-      selectedDestination.longitude
+      activeLocation.catalogDestinationId || activeLocationKey,
+      activeLocation.latitude,
+      activeLocation.longitude,
+      false,
+      controller.signal
     ).then((data) => {
-      if (!isCancelled) {
-        setWeatherData(data);
+      if (data.aborted || controller.signal.aborted || requestId !== weatherRequestIdRef.current) {
+        return;
       }
+      setWeatherData(data);
+      setWeatherLoadedForKey(activeLocationKey);
+      setIsLoadingWeather(false);
     });
 
     return () => {
-      isCancelled = true;
+      controller.abort();
     };
-  }, [selectedDestination]);
+  }, [activeLocationKey, activeLocation.catalogDestinationId, activeLocation.latitude, activeLocation.longitude]);
 
-  // Fetch real Overpass API & OpenStreetMap POIs when destination changes
+  // Fetch real Overpass API & OpenStreetMap POIs with AbortController & race guard
   useEffect(() => {
-    let isCancelled = false;
+    poiAbortRef.current?.abort();
+    const requestId = ++poiRequestIdRef.current;
+    const controller = new AbortController();
+    poiAbortRef.current = controller;
+
+    setNearbyPOIs([]);
     setIsLoadingPOIs(true);
 
     fetchOverpassTourismPOIs(
-      selectedDestination.id,
-      selectedDestination.latitude,
-      selectedDestination.longitude
+      activeLocation.catalogDestinationId,
+      activeLocation.latitude,
+      activeLocation.longitude,
+      15000,
+      controller.signal
     ).then((pois) => {
-      if (!isCancelled) {
-        setNearbyPOIs(pois);
-        setIsLoadingPOIs(false);
+      if (controller.signal.aborted || requestId !== poiRequestIdRef.current) {
+        return;
       }
+      setNearbyPOIs(pois);
+      setPoiLoadedForKey(activeLocationKey);
+      setIsLoadingPOIs(false);
     });
 
     return () => {
-      isCancelled = true;
+      controller.abort();
     };
-  }, [selectedDestination]);
+  }, [activeLocationKey, activeLocation.catalogDestinationId, activeLocation.latitude, activeLocation.longitude]);
 
-  // Compute explainable trend score
+  // Compute explainable trend score for catalog hubs, or general outdoor suitability for external locations
   const trendScoreBreakdown = useMemo(() => {
-    return computeExplainableTrendScore(selectedDestination, selectedSeason, weatherData);
-  }, [selectedDestination, selectedSeason, weatherData]);
+    if (!catalogDestination) return null;
+    return computeExplainableTrendScore(catalogDestination, selectedSeason, activeWeatherData);
+  }, [catalogDestination, selectedSeason, activeWeatherData]);
+
+  const externalSuitability = useMemo(() => {
+    if (catalogDestination) return null;
+    return calculateWeatherSuitability('General Outdoor', activeWeatherData);
+  }, [catalogDestination, activeWeatherData]);
+
+  const activeLocationEvents = useMemo(
+    () => filterEventsForActiveLocation(TOURISM_EVENTS, activeLocation),
+    [activeLocation]
+  );
 
   // Consistent catalog search suggestions (independent of category filter so users always find hubs)
   const catalogSuggestions = useMemo(() => {
@@ -205,24 +367,36 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     setGeocodingError(null);
     setIsGeocoding(false);
     setHasSearchedGeocoding(false);
-    geocodedMarkerRef.current?.remove();
-    geocodedMarkerRef.current = null;
   }, [viewKey]);
 
-  // Sync map camera when selectedDestination changes externally (e.g., Global Search or Festival card)
+  // Sync map camera & external pin whenever activeLocation changes from ANY dashboard widget
   useEffect(() => {
-    if (lastFlownDestIdRef.current === selectedDestination.id) return;
-    lastFlownDestIdRef.current = selectedDestination.id;
-    geocodedMarkerRef.current?.remove();
-    geocodedMarkerRef.current = null;
+    const map = mapInstanceRef.current;
+    if (lastFlownLocationKeyRef.current === activeLocationKey) return;
+    lastFlownLocationKeyRef.current = activeLocationKey;
     setShowInfoPanel(true);
-    mapInstanceRef.current?.flyTo({
-      center: [selectedDestination.longitude, selectedDestination.latitude],
-      zoom: 7,
-      essential: true,
-      duration: 1200,
-    });
-  }, [selectedDestination]);
+
+    if (!map) return;
+
+    if (activeLocation.source === 'geocoded') {
+      placeExternalMarker(map, activeLocation, false);
+      map.flyTo({
+        center: [activeLocation.longitude, activeLocation.latitude],
+        zoom: 9,
+        essential: true,
+        duration: 1400,
+      });
+    } else {
+      geocodedMarkerRef.current?.remove();
+      geocodedMarkerRef.current = null;
+      map.flyTo({
+        center: [activeLocation.longitude, activeLocation.latitude],
+        zoom: 7,
+        essential: true,
+        duration: 1200,
+      });
+    }
+  }, [activeLocationKey, activeLocation]);
 
   // Debounced, race-safe Open-Meteo geocoding search for global queries
   useEffect(() => {
@@ -316,11 +490,15 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
       style: styleSource,
-      center: [selectedDestination.longitude, selectedDestination.latitude],
-      zoom: 3.5,
+      center: [activeLocation.longitude, activeLocation.latitude],
+      zoom: activeLocation.source === 'geocoded' ? 9 : 3.5,
       minZoom: 1.5,
       maxZoom: 15,
     });
+
+    if (activeLocation.source === 'geocoded') {
+      placeExternalMarker(map, activeLocation, false);
+    }
 
     map.on('load', () => {
       // Add Seasonal Tourism Heatmap Source & Layer
@@ -374,17 +552,388 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
           'heatmap-opacity': 0.85,
         },
       });
+
+      // Load verified India States & Union Territories GeoJSON boundaries + clustered destinations
+      fetch('/data/india-states.geojson')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((geojson) => {
+          if (!geojson || !mapInstanceRef.current) return;
+          const activeMap = mapInstanceRef.current;
+          if (!activeMap.isStyleLoaded()) return;
+
+          if (Array.isArray(geojson.features)) {
+            for (const f of geojson.features) {
+              const code = f?.properties?.stateCode;
+              const bbox = f?.properties?.bbox;
+              if (typeof code === 'string' && Array.isArray(bbox) && bbox.length === 4) {
+                stateBboxMapRef.current.set(code, bbox as [number, number, number, number]);
+              }
+            }
+          }
+
+          if (!activeMap.getSource('india-states')) {
+            activeMap.addSource('india-states', {
+              type: 'geojson',
+              data: geojson,
+            });
+          }
+
+          if (!activeMap.getLayer('india-states-fill')) {
+            activeMap.addLayer({
+              id: 'india-states-fill',
+              type: 'fill',
+              source: 'india-states',
+              layout: { visibility: 'visible' },
+              paint: {
+                'fill-color': [
+                  'case',
+                  ['==', ['get', 'stateCode'], selectedIndiaState === 'ALL' ? '' : selectedIndiaState],
+                  '#C7F36B',
+                  '#7655B8',
+                ],
+                'fill-opacity': [
+                  'case',
+                  ['==', ['get', 'stateCode'], selectedIndiaState === 'ALL' ? '' : selectedIndiaState],
+                  0.2,
+                  0.06,
+                ],
+              },
+            });
+          }
+
+          if (!activeMap.getLayer('india-states-line')) {
+            activeMap.addLayer({
+              id: 'india-states-line',
+              type: 'line',
+              source: 'india-states',
+              layout: { visibility: 'visible' },
+              paint: {
+                'line-color': [
+                  'case',
+                  ['==', ['get', 'stateCode'], selectedIndiaState === 'ALL' ? '' : selectedIndiaState],
+                  '#C7F36B',
+                  '#B69AE8',
+                ],
+                'line-width': [
+                  'case',
+                  ['==', ['get', 'stateCode'], selectedIndiaState === 'ALL' ? '' : selectedIndiaState],
+                  2.4,
+                  1.0,
+                ],
+                'line-opacity': 0.72,
+              },
+            });
+          }
+
+          // Click a state/UT polygon to filter and zoom smoothly into that state
+          activeMap.on('click', 'india-states-fill', (e) => {
+            const pointFeatures = activeMap.queryRenderedFeatures(e.point, {
+              layers: ['india-clusters', 'india-unclustered-point'].filter((l) =>
+                Boolean(activeMap.getLayer(l))
+              ),
+            });
+            if (pointFeatures.length > 0) return;
+
+            const feature = e.features?.[0];
+            const props = feature?.properties;
+            const code = typeof props?.stateCode === 'string' ? props.stateCode : '';
+            if (!code) return;
+
+            onSelectIndiaStateRef.current?.(code);
+            const bbox = stateBboxMapRef.current.get(code) || INDIA_STATE_BY_CODE.get(code)?.bbox;
+            if (bbox) {
+              activeMap.fitBounds(
+                [
+                  [bbox[0], bbox[1]],
+                  [bbox[2], bbox[3]],
+                ],
+                { padding: 48, duration: 900 }
+              );
+            }
+          });
+
+          activeMap.on('mouseenter', 'india-states-fill', () => {
+            activeMap.getCanvas().style.cursor = 'pointer';
+          });
+          activeMap.on('mouseleave', 'india-states-fill', () => {
+            activeMap.getCanvas().style.cursor = '';
+          });
+
+          // Native WebGL clustered source for all 418+ India destinations
+          const initialPool =
+            selectedIndiaState && selectedIndiaState !== 'ALL'
+              ? indiaDestinationsRef.current.filter((d) => d.stateCode === selectedIndiaState)
+              : indiaDestinationsRef.current;
+
+          if (!activeMap.getSource('india-destinations')) {
+            activeMap.addSource('india-destinations', {
+              type: 'geojson',
+              data: buildIndiaDestinationsGeoJSON(initialPool),
+              cluster: true,
+              clusterMaxZoom: 9,
+              clusterRadius: 48,
+            });
+          }
+
+          if (!activeMap.getLayer('india-clusters')) {
+            activeMap.addLayer({
+              id: 'india-clusters',
+              type: 'circle',
+              source: 'india-destinations',
+              filter: ['has', 'point_count'],
+              paint: {
+                'circle-color': [
+                  'step',
+                  ['get', 'point_count'],
+                  '#7655B8',
+                  15,
+                  '#9D7CE0',
+                  40,
+                  '#C7F36B',
+                ],
+                'circle-radius': ['step', ['get', 'point_count'], 16, 15, 22, 40, 28],
+                'circle-opacity': 0.88,
+                'circle-stroke-width': 2,
+                'circle-stroke-color': '#21182F',
+              },
+            });
+          }
+
+          if (!activeMap.getLayer('india-cluster-count')) {
+            activeMap.addLayer({
+              id: 'india-cluster-count',
+              type: 'symbol',
+              source: 'india-destinations',
+              filter: ['has', 'point_count'],
+              layout: {
+                'text-field': ['get', 'point_count_abbreviated'],
+                'text-size': 11,
+                'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
+              },
+              paint: {
+                'text-color': ['step', ['get', 'point_count'], '#F3F1FA', 40, '#111018'],
+              },
+            });
+          }
+
+          if (!activeMap.getLayer('india-unclustered-point')) {
+            activeMap.addLayer({
+              id: 'india-unclustered-point',
+              type: 'circle',
+              source: 'india-destinations',
+              filter: ['!', ['has', 'point_count']],
+              paint: {
+                'circle-color': [
+                  'case',
+                  ['==', ['get', 'isVerified'], true],
+                  '#C7F36B',
+                  '#FCD34D',
+                ],
+                'circle-radius': 6,
+                'circle-stroke-width': 2,
+                'circle-stroke-color': '#21182F',
+              },
+            });
+          }
+
+          // Click cluster -> expand smoothly
+          activeMap.on('click', 'india-clusters', (e) => {
+            const features = activeMap.queryRenderedFeatures(e.point, {
+              layers: ['india-clusters'],
+            });
+            const clusterId = features[0]?.properties?.cluster_id;
+            const source = activeMap.getSource('india-destinations') as maplibregl.GeoJSONSource | undefined;
+            if (clusterId === undefined || !source) return;
+            source.getClusterExpansionZoom(clusterId).then((zoom) => {
+              const geom = features[0]?.geometry as { type?: string; coordinates?: number[] } | undefined;
+              if (geom?.coordinates && geom.coordinates.length >= 2) {
+                activeMap.easeTo({
+                  center: [geom.coordinates[0], geom.coordinates[1]],
+                  zoom,
+                  duration: 600,
+                });
+              }
+            }).catch(() => {
+              // Ignore cluster zoom errors on unmount
+            });
+          });
+
+          // Click unclustered India destination -> activate unified ActiveLocation + safe DOM popup
+          activeMap.on('click', 'india-unclustered-point', (e) => {
+            const f = e.features?.[0];
+            const id = f?.properties?.id;
+            if (typeof id !== 'string') return;
+            const dest = indiaDestinationsRef.current.find((d) => d.id === id);
+            if (!dest) return;
+
+            const nextLoc = indiaDestinationToActiveLocation(dest);
+            lastFlownLocationKeyRef.current = getActiveLocationKey(nextLoc);
+            geocodedMarkerRef.current?.remove();
+            geocodedMarkerRef.current = null;
+            onSelectLocationRef.current(nextLoc);
+            setShowInfoPanel(true);
+
+            activeMap.flyTo({
+              center: [dest.longitude, dest.latitude],
+              zoom: Math.max(activeMap.getZoom(), 9),
+              duration: 900,
+            });
+
+            activeIndiaPopupRef.current?.remove();
+            const popupEl = document.createElement('div');
+            popupEl.style.fontFamily = 'system-ui, sans-serif';
+            popupEl.style.fontSize = '11px';
+
+            const nameEl = document.createElement('strong');
+            nameEl.style.color = '#F3F1FA';
+            nameEl.style.display = 'block';
+            nameEl.style.fontSize = '12px';
+            nameEl.textContent = dest.name;
+            popupEl.appendChild(nameEl);
+
+            const locEl = document.createElement('span');
+            locEl.style.color = '#B69AE8';
+            locEl.style.display = 'block';
+            locEl.textContent = [dest.district ? `${dest.district} dist.` : null, dest.state]
+              .filter(Boolean)
+              .join(' · ');
+            popupEl.appendChild(locEl);
+
+            const catEl = document.createElement('span');
+            catEl.style.color = '#C7F36B';
+            catEl.style.display = 'block';
+            catEl.style.marginTop = '2px';
+            catEl.textContent = dest.category.slice(0, 3).join(', ');
+            popupEl.appendChild(catEl);
+
+            const metaEl = document.createElement('span');
+            metaEl.style.color = '#8E87A2';
+            metaEl.style.fontSize = '10px';
+            metaEl.style.display = 'block';
+            metaEl.style.marginTop = '3px';
+            metaEl.textContent = `${dest.latitude.toFixed(3)}°, ${dest.longitude.toFixed(3)}° · ${dest.isVerified ? 'Verified' : 'Unverified'} (${dest.dataSource})`;
+            popupEl.appendChild(metaEl);
+
+            activeIndiaPopupRef.current = new maplibregl.Popup({ offset: 10, closeButton: true })
+              .setLngLat([dest.longitude, dest.latitude])
+              .setDOMContent(popupEl)
+              .addTo(activeMap);
+          });
+
+          activeMap.on('mouseenter', 'india-clusters', () => {
+            activeMap.getCanvas().style.cursor = 'pointer';
+          });
+          activeMap.on('mouseleave', 'india-clusters', () => {
+            activeMap.getCanvas().style.cursor = '';
+          });
+          activeMap.on('mouseenter', 'india-unclustered-point', () => {
+            activeMap.getCanvas().style.cursor = 'pointer';
+          });
+          activeMap.on('mouseleave', 'india-unclustered-point', () => {
+            activeMap.getCanvas().style.cursor = '';
+          });
+
+          indiaLayersReadyRef.current = true;
+        })
+        .catch(() => {
+          // Non-fatal: base map still functions if GeoJSON is unavailable
+        });
     });
 
     mapInstanceRef.current = map;
 
     return () => {
+      indiaLayersReadyRef.current = false;
+      activeIndiaPopupRef.current?.remove();
+      activeIndiaPopupRef.current = null;
       geocodedMarkerRef.current?.remove();
       geocodedMarkerRef.current = null;
       map.remove();
       mapInstanceRef.current = null;
     };
   }, []);
+
+  // Keep India state highlight & clustered destination source synchronized with props
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map || !indiaLayersReadyRef.current) return;
+
+    const codeFilter = selectedIndiaState && selectedIndiaState !== 'ALL' ? selectedIndiaState : '';
+    const visibility = showIndiaLayer ? 'visible' : 'none';
+
+    for (const layerId of [
+      'india-states-fill',
+      'india-states-line',
+      'india-clusters',
+      'india-cluster-count',
+      'india-unclustered-point',
+    ]) {
+      if (map.getLayer(layerId)) {
+        map.setLayoutProperty(layerId, 'visibility', visibility);
+      }
+    }
+
+    if (map.getLayer('india-states-fill')) {
+      map.setPaintProperty('india-states-fill', 'fill-color', [
+        'case',
+        ['==', ['get', 'stateCode'], codeFilter],
+        '#C7F36B',
+        '#7655B8',
+      ]);
+      map.setPaintProperty('india-states-fill', 'fill-opacity', [
+        'case',
+        ['==', ['get', 'stateCode'], codeFilter],
+        0.2,
+        0.06,
+      ]);
+    }
+
+    if (map.getLayer('india-states-line')) {
+      map.setPaintProperty('india-states-line', 'line-color', [
+        'case',
+        ['==', ['get', 'stateCode'], codeFilter],
+        '#C7F36B',
+        '#B69AE8',
+      ]);
+      map.setPaintProperty('india-states-line', 'line-width', [
+        'case',
+        ['==', ['get', 'stateCode'], codeFilter],
+        2.4,
+        1.0,
+      ]);
+    }
+
+    const src = map.getSource('india-destinations') as maplibregl.GeoJSONSource | undefined;
+    if (src) {
+      src.setData(buildIndiaDestinationsGeoJSON(filteredIndiaDestinations));
+    }
+  }, [selectedIndiaState, filteredIndiaDestinations, showIndiaLayer]);
+
+  // Smoothly focus India or selected state bbox when triggered from IndiaDiscoveryPanel
+  useEffect(() => {
+    if (focusIndiaNonce === 0) return;
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    setShowIndiaLayer(true);
+
+    if (selectedIndiaState && selectedIndiaState !== 'ALL') {
+      const bbox =
+        stateBboxMapRef.current.get(selectedIndiaState) ||
+        INDIA_STATE_BY_CODE.get(selectedIndiaState)?.bbox;
+      if (bbox) {
+        map.fitBounds(
+          [
+            [bbox[0], bbox[1]],
+            [bbox[2], bbox[3]],
+          ],
+          { padding: 48, duration: 900 }
+        );
+        return;
+      }
+    }
+
+    map.fitBounds(INDIA_BOUNDS, { padding: 30, duration: 900 });
+  }, [focusIndiaNonce, selectedIndiaState]);
 
   // Update Seasonal Heatmap Layer when season or display mode changes
   useEffect(() => {
@@ -429,7 +978,7 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     destinationMarkersRef.current = [];
 
     filteredDestinations.forEach((dest) => {
-      const isSelected = dest.id === selectedDestination.id;
+      const isSelected = activeLocation.catalogDestinationId === dest.id;
       const isTrending = dest.isTrending;
       const suitability = dest.seasonalSuitability[selectedSeason] || 80;
 
@@ -459,10 +1008,11 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
       `;
 
       el.addEventListener('click', () => {
-        lastFlownDestIdRef.current = dest.id;
+        const nextLoc = locationFromCatalogDestination(dest);
+        lastFlownLocationKeyRef.current = getActiveLocationKey(nextLoc);
         geocodedMarkerRef.current?.remove();
         geocodedMarkerRef.current = null;
-        onSelectDestination(dest);
+        onSelectLocation(nextLoc);
         setShowInfoPanel(true);
         map.flyTo({
           center: [dest.longitude, dest.latitude],
@@ -478,7 +1028,7 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
 
       destinationMarkersRef.current.push(marker);
     });
-  }, [filteredDestinations, selectedDestination, selectedSeason, onSelectDestination]);
+  }, [filteredDestinations, activeLocation.catalogDestinationId, selectedSeason, onSelectLocation]);
 
   // Update Overpass API POI Markers around selected destination
   useEffect(() => {
@@ -488,9 +1038,9 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     poiMarkersRef.current.forEach((m) => m.remove());
     poiMarkersRef.current = [];
 
-    if (!showPOILayer || nearbyPOIs.length === 0) return;
+    if (!showPOILayer || activeNearbyPOIs.length === 0) return;
 
-    const filteredPOIs = nearbyPOIs.filter((poi) => {
+    const filteredPOIs = activeNearbyPOIs.filter((poi) => {
       if (activePOIFilter === 'All') return true;
       return poi.category === activePOIFilter;
     });
@@ -525,24 +1075,57 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
         symbol = '🍴';
       }
 
-      el.innerHTML = `
-        <div class="group relative flex items-center justify-center">
-          <div class="w-6 h-6 rounded-md flex items-center justify-center text-[10px] shadow-md border border-white/20 transition-transform group-hover:scale-125" style="background: ${bg}; color: #111018; font-weight: bold;">
-            ${symbol}
-          </div>
-          <div class="opacity-0 group-hover:opacity-100 transition-opacity absolute bottom-full mb-1 left-1/2 -translate-x-1/2 whitespace-nowrap px-2 py-0.5 rounded text-[10px] shadow-lg pointer-events-none z-20" style="background: #251D33; border: 1px solid rgba(182,154,232,0.4); color: #F3F1FA;">
-            ${poi.name} <span class="text-[9px] text-[#C7F36B]">(${poi.category})</span>
-          </div>
-        </div>
-      `;
+      // Safe DOM APIs for external OSM POI names
+      const wrapper = document.createElement('div');
+      wrapper.className = 'group relative flex items-center justify-center';
 
-      const popup = new maplibregl.Popup({ offset: 12, closeButton: false }).setHTML(`
-        <div style="font-family: system-ui; font-size: 11px;">
-          <strong style="color: #F3F1FA; display: block; font-size: 12px; margin-bottom: 2px;">${poi.name}</strong>
-          <span style="color: #C7F36B; font-weight: 600;">${poi.category}</span>
-          <p style="color: #8E87A2; font-size: 10px; margin-top: 4px;">Source: ${poi.source}</p>
-        </div>
-      `);
+      const badge = document.createElement('div');
+      badge.className = 'w-6 h-6 rounded-md flex items-center justify-center text-[10px] shadow-md border border-white/20 transition-transform group-hover:scale-125';
+      badge.style.background = bg;
+      badge.style.color = '#111018';
+      badge.style.fontWeight = 'bold';
+      badge.textContent = symbol;
+      wrapper.appendChild(badge);
+
+      const tooltip = document.createElement('div');
+      tooltip.className = 'opacity-0 group-hover:opacity-100 transition-opacity absolute bottom-full mb-1 left-1/2 -translate-x-1/2 whitespace-nowrap px-2 py-0.5 rounded text-[10px] shadow-lg pointer-events-none z-20';
+      tooltip.style.background = '#251D33';
+      tooltip.style.border = '1px solid rgba(182,154,232,0.4)';
+      tooltip.style.color = '#F3F1FA';
+      tooltip.textContent = `${poi.name} `;
+      const catSpan = document.createElement('span');
+      catSpan.className = 'text-[9px] text-[#C7F36B]';
+      catSpan.textContent = `(${poi.category})`;
+      tooltip.appendChild(catSpan);
+      wrapper.appendChild(tooltip);
+      el.appendChild(wrapper);
+
+      const popupEl = document.createElement('div');
+      popupEl.style.fontFamily = 'system-ui';
+      popupEl.style.fontSize = '11px';
+
+      const titleEl = document.createElement('strong');
+      titleEl.style.color = '#F3F1FA';
+      titleEl.style.display = 'block';
+      titleEl.style.fontSize = '12px';
+      titleEl.style.marginBottom = '2px';
+      titleEl.textContent = poi.name;
+      popupEl.appendChild(titleEl);
+
+      const catEl = document.createElement('span');
+      catEl.style.color = '#C7F36B';
+      catEl.style.fontWeight = '600';
+      catEl.textContent = poi.category;
+      popupEl.appendChild(catEl);
+
+      const srcEl = document.createElement('p');
+      srcEl.style.color = '#8E87A2';
+      srcEl.style.fontSize = '10px';
+      srcEl.style.marginTop = '4px';
+      srcEl.textContent = `Source: ${poi.source}`;
+      popupEl.appendChild(srcEl);
+
+      const popup = new maplibregl.Popup({ offset: 12, closeButton: false }).setDOMContent(popupEl);
 
       const marker = new maplibregl.Marker({ element: el })
         .setLngLat([poi.longitude, poi.latitude])
@@ -551,14 +1134,15 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
 
       poiMarkersRef.current.push(marker);
     });
-  }, [nearbyPOIs, showPOILayer, activePOIFilter]);
+  }, [activeNearbyPOIs, showPOILayer, activePOIFilter]);
 
   // Zoom / Fly functions
   const handleFlyTo = (dest: DestinationEntity) => {
-    lastFlownDestIdRef.current = dest.id;
+    const nextLoc = locationFromCatalogDestination(dest);
+    lastFlownLocationKeyRef.current = getActiveLocationKey(nextLoc);
     geocodedMarkerRef.current?.remove();
     geocodedMarkerRef.current = null;
-    onSelectDestination(dest);
+    onSelectLocation(nextLoc);
     setShowInfoPanel(true);
     mapInstanceRef.current?.flyTo({
       center: [dest.longitude, dest.latitude],
@@ -589,6 +1173,9 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   };
 
   const handleSelectGeocodedLocation = (geo: GeocodingResult) => {
+    const nextLoc = locationFromGeocodingResult(geo, destinations);
+    const displayLabel = formatActiveLocationLabel(nextLoc);
+
     suppressNextGeocodeRef.current = true;
     geocodeAbortRef.current?.abort();
     geocodeRequestIdRef.current += 1;
@@ -598,61 +1185,33 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
     setHasSearchedGeocoding(false);
     setIsSearchOpen(false);
     setActiveOptionIndex(-1);
-    setSearchQuery(geo.country ? `${geo.name}, ${geo.country}` : geo.name);
+    setSearchQuery(displayLabel);
     searchInputRef.current?.blur();
+
+    lastFlownLocationKeyRef.current = getActiveLocationKey(nextLoc);
+    onSelectLocation(nextLoc);
+    setShowInfoPanel(true);
 
     const map = mapInstanceRef.current;
     if (map) {
-      geocodedMarkerRef.current?.remove();
-
-      // Build marker & popup using safe DOM APIs (no innerHTML with external geocoding strings)
-      const pinEl = document.createElement('div');
-      pinEl.className = 'w-7 h-7 rounded-full flex items-center justify-center shadow-lg border-2 border-white';
-      pinEl.style.background = '#B69AE8';
-      pinEl.style.color = '#111018';
-      pinEl.style.fontWeight = '800';
-      pinEl.style.fontSize = '12px';
-      pinEl.textContent = '◎';
-
-      const popupContent = document.createElement('div');
-      popupContent.style.fontFamily = 'system-ui, sans-serif';
-      popupContent.style.fontSize = '11px';
-
-      const title = document.createElement('strong');
-      title.style.color = '#F3F1FA';
-      title.style.display = 'block';
-      title.style.fontSize = '12px';
-      title.textContent = geo.name;
-      popupContent.appendChild(title);
-
-      const subtitle = document.createElement('span');
-      subtitle.style.color = '#C7F36B';
-      subtitle.style.display = 'block';
-      subtitle.textContent = [geo.admin1, geo.country].filter(Boolean).join(', ') || 'Global Location';
-      popupContent.appendChild(subtitle);
-
-      const coords = document.createElement('span');
-      coords.style.color = '#8E87A2';
-      coords.style.fontSize = '10px';
-      coords.style.display = 'block';
-      coords.style.marginTop = '3px';
-      coords.textContent = `${geo.latitude.toFixed(3)}°, ${geo.longitude.toFixed(3)}° · Open-Meteo Geocoding`;
-      popupContent.appendChild(coords);
-
-      const popup = new maplibregl.Popup({ offset: 14, closeButton: true }).setDOMContent(popupContent);
-      const marker = new maplibregl.Marker({ element: pinEl })
-        .setLngLat([geo.longitude, geo.latitude])
-        .setPopup(popup)
-        .addTo(map);
-      marker.togglePopup();
-      geocodedMarkerRef.current = marker;
-
-      map.flyTo({
-        center: [geo.longitude, geo.latitude],
-        zoom: 9,
-        essential: true,
-        duration: 1400,
-      });
+      if (nextLoc.source === 'geocoded') {
+        placeExternalMarker(map, nextLoc, true);
+        map.flyTo({
+          center: [nextLoc.longitude, nextLoc.latitude],
+          zoom: 9,
+          essential: true,
+          duration: 1400,
+        });
+      } else {
+        geocodedMarkerRef.current?.remove();
+        geocodedMarkerRef.current = null;
+        map.flyTo({
+          center: [nextLoc.longitude, nextLoc.latitude],
+          zoom: 7,
+          essential: true,
+          duration: 1200,
+        });
+      }
     }
   };
 
@@ -707,13 +1266,17 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
   };
 
   const handleResetView = () => {
-    geocodedMarkerRef.current?.remove();
-    geocodedMarkerRef.current = null;
     mapInstanceRef.current?.flyTo({
-      center: [selectedDestination.longitude, selectedDestination.latitude],
-      zoom: 3.5,
+      center: [activeLocation.longitude, activeLocation.latitude],
+      zoom: activeLocation.source === 'geocoded' ? 9 : 3.5,
       duration: 1000,
     });
+  };
+
+  const handleIndiaView = () => {
+    setShowIndiaLayer(true);
+    setViewMode('map');
+    mapInstanceRef.current?.fitBounds(INDIA_BOUNDS, { padding: 30, duration: 900 });
   };
 
   const handleZoomIn = () => mapInstanceRef.current?.zoomIn();
@@ -1093,7 +1656,7 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
               }`}
             >
               <Eye className="w-3 h-3" />
-              <span>Nearby POIs ({nearbyPOIs.length})</span>
+              <span>Nearby POIs ({activeNearbyPOIs.length})</span>
             </button>
 
             {showPOILayer && (
@@ -1115,7 +1678,42 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowIndiaLayer((v) => !v)}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1.5 ${
+                showIndiaLayer
+                  ? 'bg-[#7655B8]/30 text-[#F3F1FA] border border-[#B69AE8]/40'
+                  : 'bg-[#251D33] text-[#8E87A2]'
+              }`}
+              title="Toggle India state boundaries and clustered destinations"
+            >
+              <Globe2 className="w-3 h-3 text-[#C7F36B]" />
+              <span>India Layer ({filteredIndiaDestinations.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleIndiaView}
+              className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#251D33] border border-[rgba(182,154,232,0.22)] text-[#C7F36B] hover:border-[#C7F36B] transition-colors"
+              title="Fit map to all 28 Indian states & 8 Union Territories"
+            >
+              India View
+            </button>
+            {selectedIndiaStateMeta && onSelectIndiaState && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectIndiaState('ALL');
+                  mapInstanceRef.current?.fitBounds(INDIA_BOUNDS, { padding: 30, duration: 900 });
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-mono bg-[#C7F36B]/15 text-[#C7F36B] border border-[#C7F36B]/35 hover:bg-[#C7F36B]/25 transition-colors"
+                title="Clear state filter"
+              >
+                <span>{selectedIndiaStateMeta.name}</span>
+                <X className="w-3 h-3" />
+              </button>
+            )}
             <button
               onClick={handleZoomIn}
               className="p-1 rounded bg-[#251D33] text-[#8E87A2] hover:text-[#F3F1FA]"
@@ -1176,7 +1774,7 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredDestinations.map((dest) => {
-                  const isSelected = dest.id === selectedDestination.id;
+                  const isSelected = activeLocation.catalogDestinationId === dest.id;
                   const suitability = dest.seasonalSuitability[selectedSeason] || 80;
 
                   return (
@@ -1234,8 +1832,8 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
               <span className="text-[#BCB5CE]">Monitored Destination</span>
             </div>
             <div className="flex items-center gap-2 text-[11px] text-[#8E87A2]">
-              <span className="w-2.5 h-2.5 rounded bg-[#C7F36B]" />
-              <span>Overpass POI</span>
+              <span className="w-2.5 h-2.5 rounded-full bg-[#C7F36B] border border-[#21182F]" />
+              <span>India Cluster / Verified</span>
             </div>
             <div className="text-[11px] font-mono text-[#8E87A2]">
               Suitability Matrix: <strong className="text-[#C7F36B]">{selectedSeason}</strong>
@@ -1249,33 +1847,91 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
         <div className="border-t border-[rgba(182,154,232,0.2)] bg-[#21182F]/95 backdrop-blur-xl p-6 transition-all duration-300">
           <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-[rgba(182,154,232,0.15)]">
             <div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <h3 className="text-xl font-bold tracking-tight text-[#F3F1FA]">
-                  {selectedDestination.name}
+                  {activeLocation.name}
                 </h3>
                 <span className="text-xs text-[#8E87A2]">
-                  · {selectedDestination.state}, {selectedDestination.country}
+                  · {[
+                    matchedIndiaDestination?.district || activeLocation.district
+                      ? `${matchedIndiaDestination?.district || activeLocation.district} dist.`
+                      : null,
+                    activeLocation.admin1,
+                    activeLocation.country,
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}
                 </span>
-                <span
-                  className={`text-xs px-2.5 py-0.5 rounded font-mono font-bold ${
-                    selectedDestination.isTrending
-                      ? 'bg-[#C7F36B]/15 text-[#C7F36B] border border-[#C7F36B]/30'
-                      : 'bg-[#B69AE8]/15 text-[#B69AE8] border border-[#B69AE8]/30'
-                  }`}
-                >
-                  {selectedDestination.primaryCategory}
+                <span className="text-[10px] font-mono text-[#BCB5CE]">
+                  {activeLocation.latitude.toFixed(3)}°, {activeLocation.longitude.toFixed(3)}°
                 </span>
+                {catalogDestination ? (
+                  <span
+                    className={`text-xs px-2.5 py-0.5 rounded font-mono font-bold ${
+                      catalogDestination.isTrending
+                        ? 'bg-[#C7F36B]/15 text-[#C7F36B] border border-[#C7F36B]/30'
+                        : 'bg-[#B69AE8]/15 text-[#B69AE8] border border-[#B69AE8]/30'
+                    }`}
+                  >
+                    {catalogDestination.primaryCategory}
+                  </span>
+                ) : matchedIndiaDestination ? (
+                  <span
+                    className={`inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded font-mono font-bold border ${
+                      matchedIndiaDestination.isVerified
+                        ? 'bg-[#C7F36B]/15 text-[#C7F36B] border-[#C7F36B]/30'
+                        : 'bg-amber-400/15 text-amber-200 border-amber-300/30'
+                    }`}
+                  >
+                    {matchedIndiaDestination.isVerified ? (
+                      <ShieldCheck className="w-3 h-3" />
+                    ) : (
+                      <AlertTriangle className="w-3 h-3" />
+                    )}
+                    {matchedIndiaDestination.isVerified ? 'India DB · Verified' : 'Live · Unverified'}
+                  </span>
+                ) : (
+                  <span className="text-[10px] px-2.5 py-0.5 rounded font-mono font-bold bg-[#B69AE8]/15 text-[#B69AE8] border border-[#B69AE8]/35">
+                    Geocoded Location
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-[#BCB5CE] mt-1 max-w-2xl">
-                {selectedDestination.summary}
+              <p className="text-xs text-[#BCB5CE] mt-1 max-w-3xl">
+                {catalogDestination
+                  ? catalogDestination.summary
+                  : matchedIndiaDestination
+                  ? matchedIndiaDestination.description
+                  : `External location outside the GO TRENDS static catalog. Showing live Open-Meteo weather, general outdoor suitability, and real Overpass/OpenStreetMap attractions for ${activeLocationLabel}.`}
               </p>
+              {matchedIndiaDestination && (
+                <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                  {matchedIndiaDestination.category.map((cat) => (
+                    <span
+                      key={cat}
+                      className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#2B203D] text-[#B69AE8] border border-[rgba(182,154,232,0.2)]"
+                    >
+                      {cat}
+                    </span>
+                  ))}
+                  {matchedIndiaDestination.bestSeason && (
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#1B1527] text-[#C7F36B] border border-[#C7F36B]/25">
+                      Best: {matchedIndiaDestination.bestSeason}
+                    </span>
+                  )}
+                  <span className="text-[10px] font-mono text-[#8E87A2]">
+                    Source: {matchedIndiaDestination.dataSource}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-3">
               <button
                 onClick={() =>
                   onOpenCopilot(
-                    `Perform a full tourism trend, Open-Meteo weather suitability audit, and Overpass POI dispersal plan for ${selectedDestination.name}, ${selectedDestination.country}.`
+                    catalogDestination
+                      ? `Perform a full tourism trend, Open-Meteo weather suitability audit, and Overpass POI dispersal plan for ${activeLocationLabel}.`
+                      : `Provide live Open-Meteo weather, general travel suitability, and available vs unavailable tourism data for ${activeLocationLabel} in ${selectedSeason}.`
                   )
                 }
                 className="px-4 py-2 text-xs font-bold rounded-xl bg-gradient-to-r from-[#B69AE8] to-[#C7F36B] text-[#111018] hover:opacity-90 transition-opacity flex items-center gap-1.5 shadow-md"
@@ -1293,33 +1949,48 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
               <div>
                 <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
                   <span>Current Weather</span>
-                  <span className={`text-[10px] font-mono ${weatherData?.isRealData ? 'text-[#C7F36B]' : 'text-amber-300'}`}>
-                    {weatherData?.isRealData
-                      ? weatherData.isCached
+                  <span
+                    className={`text-[10px] font-mono ${
+                      isLoadingWeather
+                        ? 'text-[#B69AE8]'
+                        : activeWeatherData?.isRealData
+                        ? 'text-[#C7F36B]'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {isLoadingWeather
+                      ? 'Loading...'
+                      : activeWeatherData?.isRealData
+                      ? activeWeatherData.isCached
                         ? 'Cached Open-Meteo'
                         : 'Live Open-Meteo'
                       : 'Unavailable'}
                   </span>
                 </div>
-                {weatherData?.isRealData && weatherData.current ? (
+                {isLoadingWeather ? (
+                  <p className="text-xs text-[#BCB5CE] mt-3 flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 text-[#C7F36B] animate-spin" />
+                    <span>Fetching weather for {activeLocation.name}...</span>
+                  </p>
+                ) : activeWeatherData?.isRealData && activeWeatherData.current ? (
                   <>
                     <div className="flex items-baseline gap-2 mt-1">
                       <span className="text-3xl font-bold font-mono text-[#F3F1FA]">
-                        {weatherData.current.temperature}°C
+                        {activeWeatherData.current.temperature}°C
                       </span>
                       <span className="text-xs text-[#C7F36B] font-medium">
-                        {weatherData.current.weatherCondition}
+                        {activeWeatherData.current.weatherCondition}
                       </span>
                     </div>
                     <div className="text-[11px] text-[#8E87A2] mt-2 space-y-0.5">
-                      <p>Humidity: <strong className="text-[#F3F1FA]">{weatherData.current.relativeHumidity}%</strong></p>
-                      <p>Wind: <strong className="text-[#F3F1FA]">{weatherData.current.windSpeed} km/h</strong></p>
-                      <p>Cloud Cover: <strong className="text-[#F3F1FA]">{weatherData.current.cloudCover}%</strong></p>
+                      <p>Humidity: <strong className="text-[#F3F1FA]">{activeWeatherData.current.relativeHumidity}%</strong></p>
+                      <p>Wind: <strong className="text-[#F3F1FA]">{activeWeatherData.current.windSpeed} km/h</strong></p>
+                      <p>Cloud Cover: <strong className="text-[#F3F1FA]">{activeWeatherData.current.cloudCover}%</strong></p>
                     </div>
                   </>
                 ) : (
                   <p className="text-xs text-amber-200/90 mt-3">
-                    {weatherData?.error || 'Live Open-Meteo observations unavailable.'}
+                    {activeWeatherData?.error || 'Live Open-Meteo observations unavailable.'}
                   </p>
                 )}
               </div>
@@ -1329,9 +2000,9 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
                 <span className="text-[10px] font-mono text-[#8E87A2] block mb-1">
                   7-Day Forecast (Max / Min)
                 </span>
-                {weatherData?.isRealData && weatherData.daily.length > 0 ? (
+                {activeWeatherData?.isRealData && activeWeatherData.daily.length > 0 ? (
                   <div className="grid grid-cols-7 gap-1 text-center">
-                    {weatherData.daily.slice(0, 7).map((d, i) => (
+                    {activeWeatherData.daily.slice(0, 7).map((d, i) => (
                       <div key={i} className="p-1 rounded bg-[#1B1527] text-[10px]">
                         <span className="text-[#8E87A2] block">{d.date.slice(5)}</span>
                         <span className="font-mono text-[#C7F36B] font-bold block">{d.tempMax}°</span>
@@ -1340,94 +2011,148 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
                     ))}
                   </div>
                 ) : (
-                  <span className="text-[10px] text-[#8E87A2]">Forecast unavailable</span>
+                  <span className="text-[10px] text-[#8E87A2]">
+                    {isLoadingWeather ? 'Loading forecast...' : 'Forecast unavailable'}
+                  </span>
                 )}
               </div>
             </div>
 
-            {/* 2. Explainable Tourism Trend Score (Illustrative Modelled Index) */}
+            {/* 2. Explainable Tourism Trend Score (Catalog) or Honest Unavailable Card (External) */}
             <div className="p-4 rounded-xl plum-card flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
-                  <span>Trend Score (Model)</span>
-                  <span className="text-xs font-mono font-bold text-[#C7F36B]">
-                    {trendScoreBreakdown.finalTrendScore} / 100
-                  </span>
-                </div>
+              {catalogDestination && trendScoreBreakdown ? (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
+                      <span>Trend Score (Model)</span>
+                      <span className="text-xs font-mono font-bold text-[#C7F36B]">
+                        {trendScoreBreakdown.finalTrendScore} / 100
+                      </span>
+                    </div>
 
-                <div className="w-full bg-[#1B1527] h-2 rounded-full overflow-hidden mt-1 mb-3">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#7655B8] to-[#C7F36B] rounded-full"
-                    style={{ width: `${trendScoreBreakdown.finalTrendScore}%` }}
-                  />
-                </div>
+                    <div className="w-full bg-[#1B1527] h-2 rounded-full overflow-hidden mt-1 mb-3">
+                      <div
+                        className="h-full bg-gradient-to-r from-[#7655B8] to-[#C7F36B] rounded-full"
+                        style={{ width: `${trendScoreBreakdown.finalTrendScore}%` }}
+                      />
+                    </div>
 
-                <div className="space-y-1.5 text-[11px]">
-                  <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Catalog Search (30%):</span>
-                    <span className="font-mono text-[#F3F1FA]">{trendScoreBreakdown.searchInterestFactor.measuredValue} pts</span>
+                    <div className="space-y-1.5 text-[11px]">
+                      <div className="flex justify-between">
+                        <span className="text-[#8E87A2]">Catalog Search (30%):</span>
+                        <span className="font-mono text-[#F3F1FA]">{trendScoreBreakdown.searchInterestFactor.measuredValue} pts</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#8E87A2]">Weather Index (25%):</span>
+                        <span className="font-mono text-[#C7F36B]">
+                          {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex !== null
+                            ? `${trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex} pts`
+                            : 'N/A'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#8E87A2]">Seasonal Fit (20%):</span>
+                        <span className="font-mono text-[#B69AE8]">{trendScoreBreakdown.seasonalDemandFactor.modelPrediction} pts</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#8E87A2]">Catalog Hist. (15%):</span>
+                        <span className="font-mono text-[#F3F1FA]">{trendScoreBreakdown.historicalPatternFactor.measuredBenchmark} pts</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#8E87A2]">Event Mult. (10%):</span>
+                        <span className="font-mono text-[#C7F36B]">{trendScoreBreakdown.eventImpactFactor.eventSurgeFactor} pts</span>
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Weather Index (25%):</span>
-                    <span className="font-mono text-[#C7F36B]">
-                      {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex !== null
-                        ? `${trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex} pts`
-                        : 'N/A'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Seasonal Fit (20%):</span>
-                    <span className="font-mono text-[#B69AE8]">{trendScoreBreakdown.seasonalDemandFactor.modelPrediction} pts</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Catalog Hist. (15%):</span>
-                    <span className="font-mono text-[#F3F1FA]">{trendScoreBreakdown.historicalPatternFactor.measuredBenchmark} pts</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#8E87A2]">Event Mult. (10%):</span>
-                    <span className="font-mono text-[#C7F36B]">{trendScoreBreakdown.eventImpactFactor.eventSurgeFactor} pts</span>
-                  </div>
-                </div>
-              </div>
 
-              <p className="text-[10px] text-[#8E87A2] mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)]">
-                Illustrative weighted index (not a live Google Trends feed).
-              </p>
+                  <p className="text-[10px] text-[#8E87A2] mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)]">
+                    Illustrative weighted index (not a live Google Trends feed).
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-2">
+                      <span>Catalog Trend Score</span>
+                      <span className="text-[10px] font-mono text-amber-300">UNAVAILABLE</span>
+                    </div>
+                    <p className="text-xs font-semibold text-[#F3F1FA] mt-2">
+                      Location-specific data currently unavailable.
+                    </p>
+                    <p className="text-[11px] text-[#BCB5CE] mt-2 leading-relaxed">
+                      {activeLocationLabel} is not in the GO TRENDS static catalog. Catalog rank, seasonal demand model, and benchmark growth are omitted rather than borrowing another destination&rsquo;s metrics.
+                    </p>
+                  </div>
+                  <p className="text-[10px] text-[#8E87A2] mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)]">
+                    See Predictive Chart for live search trends availability.
+                  </p>
+                </>
+              )}
             </div>
 
             {/* 3. Seasonality & Weather Suitability */}
             <div className="p-4 rounded-xl plum-card flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
-                  <span>Weather Suitability Index</span>
-                  <span className="text-xs font-bold text-[#C7F36B]">
-                    {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex !== null
-                      ? `${trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex}/100`
-                      : 'Unavailable'}
-                  </span>
-                </div>
-                <p className="text-xs text-[#BCB5CE] mt-1">
-                  {trendScoreBreakdown.weatherSuitabilityFactor.description}
-                </p>
+              {catalogDestination && trendScoreBreakdown ? (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
+                      <span>Weather Suitability Index</span>
+                      <span className="text-xs font-bold text-[#C7F36B]">
+                        {trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex !== null
+                          ? `${trendScoreBreakdown.weatherSuitabilityFactor.calculatedIndex}/100`
+                          : 'Unavailable'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#BCB5CE] mt-1">
+                      {trendScoreBreakdown.weatherSuitabilityFactor.description}
+                    </p>
 
-                <div className="mt-4 pt-3 border-t border-[rgba(182,154,232,0.15)]">
-                  <span className="text-xs text-[#8E87A2] block mb-1">Best Visiting Season</span>
-                  <span className="text-sm font-bold text-[#B69AE8]">
-                    {selectedDestination.bestSeason} Peak Window
-                  </span>
-                </div>
+                    <div className="mt-4 pt-3 border-t border-[rgba(182,154,232,0.15)]">
+                      <span className="text-xs text-[#8E87A2] block mb-1">Best Visiting Season</span>
+                      <span className="text-sm font-bold text-[#B69AE8]">
+                        {catalogDestination.bestSeason} Peak Window
+                      </span>
+                    </div>
 
-                <div className="mt-3">
-                  <span className="text-xs text-[#8E87A2] block mb-1">Catalog Search Benchmark</span>
-                  <span className="text-sm font-mono font-bold text-[#C7F36B]">
-                    {selectedDestination.searchGrowthYoY} (static)
-                  </span>
-                </div>
-              </div>
+                    <div className="mt-3">
+                      <span className="text-xs text-[#8E87A2] block mb-1">Catalog Search Benchmark</span>
+                      <span className="text-sm font-mono font-bold text-[#C7F36B]">
+                        {catalogDestination.searchGrowthYoY} (static)
+                      </span>
+                    </div>
+                  </div>
 
-              <div className="mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)] text-[11px] text-[#8E87A2]">
-                Catalog Rank <strong className="text-[#F3F1FA]">#{selectedDestination.rank}</strong>
-              </div>
+                  <div className="mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)] text-[11px] text-[#8E87A2]">
+                    Catalog Rank <strong className="text-[#F3F1FA]">#{catalogDestination.rank}</strong>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-[#8E87A2] mb-1">
+                      <span>Outdoor Weather Fit</span>
+                      <span className="text-xs font-bold text-[#C7F36B]">
+                        {externalSuitability && externalSuitability.score !== null
+                          ? `${externalSuitability.score}/100`
+                          : isLoadingWeather
+                          ? 'Loading...'
+                          : 'Unavailable'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#BCB5CE] mt-1">
+                      {externalSuitability?.explanation ||
+                        'Computed strictly from live Open-Meteo temperature, wind, and precipitation.'}
+                    </p>
+                    <div className="mt-4 pt-3 border-t border-[rgba(182,154,232,0.15)] text-[11px] space-y-1 text-[#8E87A2]">
+                      <p>Best Visiting Season: <strong className="text-[#F3F1FA]">Unavailable</strong></p>
+                      <p>Catalog Rank: <strong className="text-[#F3F1FA]">External (Not ranked)</strong></p>
+                    </div>
+                  </div>
+                  <div className="mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)] text-[10px] text-[#8E87A2]">
+                    Derived from live Open-Meteo (General Outdoor)
+                  </div>
+                </>
+              )}
             </div>
 
             {/* 4. Real Overpass API & OpenStreetMap Attractions */}
@@ -1436,32 +2161,47 @@ export const MapLibreMapWidget: React.FC<MapLibreMapWidgetProps> = ({
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs text-[#8E87A2]">Nearby OSM Attractions</span>
                   <span className="text-[10px] font-mono text-[#C7F36B]">
-                    {isLoadingPOIs ? 'Querying...' : `${nearbyPOIs.length} Points`}
+                    {isLoadingPOIs ? 'Querying...' : `${activeNearbyPOIs.length} Points`}
                   </span>
                 </div>
 
-                <ul className="space-y-1.5 text-xs text-[#F3F1FA] max-h-36 overflow-y-auto pr-1">
-                  {nearbyPOIs.slice(0, 5).map((poi) => (
-                    <li key={poi.id} className="flex items-start gap-1.5 p-1 rounded bg-[#251D33]/70">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#C7F36B] mt-1.5 shrink-0" />
-                      <div className="overflow-hidden">
-                        <span className="font-semibold block truncate">{poi.name}</span>
-                        <span className="text-[10px] text-[#B69AE8] block">{poi.category}</span>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                {isLoadingPOIs ? (
+                  <p className="text-xs text-[#BCB5CE] py-4 flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 text-[#C7F36B] animate-spin" />
+                    <span>Querying Overpass API...</span>
+                  </p>
+                ) : activeNearbyPOIs.length === 0 ? (
+                  <p className="text-xs text-[#8E87A2] py-4">
+                    No nearby OSM POIs returned for {activeLocation.name}.
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5 text-xs text-[#F3F1FA] max-h-36 overflow-y-auto pr-1">
+                    {activeNearbyPOIs.slice(0, 5).map((poi) => (
+                      <li key={poi.id} className="flex items-start gap-1.5 p-1 rounded bg-[#251D33]/70">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#C7F36B] mt-1.5 shrink-0" />
+                        <div className="overflow-hidden">
+                          <span className="font-semibold block truncate">{poi.name}</span>
+                          <span className="text-[10px] text-[#B69AE8] block">{poi.category}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
 
-              <div className="mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)] text-[10px] text-[#8E87A2] flex items-center justify-between">
+              <div className="mt-3 pt-2 border-t border-[rgba(182,154,232,0.15)] text-[10px] text-[#8E87A2] flex items-center justify-between gap-2">
                 <span>Data: OpenStreetMap / Overpass</span>
-                {(() => {
-                  const ev = TOURISM_EVENTS.find((e) => e.destinationId === selectedDestination.id);
-                  if (ev) {
-                    return <span className="text-[#C7F36B] font-semibold">{ev.name}</span>;
-                  }
-                  return <span>Regular calendar active</span>;
-                })()}
+                {activeLocationEvents.scope === 'local' && activeLocationEvents.events[0] ? (
+                  <span className="text-[#C7F36B] font-semibold truncate">
+                    {activeLocationEvents.events[0].name}
+                  </span>
+                ) : activeLocationEvents.scope === 'regional' ? (
+                  <span className="text-[#B69AE8] font-medium truncate">
+                    Regional event in {activeLocation.country}
+                  </span>
+                ) : (
+                  <span>No catalog events</span>
+                )}
               </div>
             </div>
           </div>

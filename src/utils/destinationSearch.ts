@@ -128,3 +128,141 @@ export function filterEventsByQuery(events: TourismEvent[], rawQuery: string): T
     return tokens.every((token) => haystack.includes(token));
   });
 }
+
+export interface UnifiedSearchResult {
+  id: string;
+  name: string;
+  state: string;
+  district?: string;
+  country: string;
+  categoryLabel: string;
+  badgeLabel: string;
+  latitude: number;
+  longitude: number;
+  kind: 'catalog' | 'india';
+  isDuplicateName: boolean;
+  isVerified: boolean;
+  catalogDest?: DestinationEntity;
+  indiaDest?: import('../services/indiaDestinationService.ts').IndiaDestination;
+}
+
+/**
+ * Searches both the 12-hub global catalog AND the 418+ India destination database,
+ * deduplicating overlapping Indian catalog hubs (Manali, Goa, Varanasi, Munnar) and
+ * marking duplicate destination names for explicit state/district disambiguation.
+ */
+export function searchUnifiedDestinations(
+  rawQuery: string,
+  catalogDestinations: DestinationEntity[],
+  indiaDestinations: import('../services/indiaDestinationService.ts').IndiaDestination[],
+  limit = 16
+): UnifiedSearchResult[] {
+  const normalized = normalizeSearchQuery(rawQuery);
+  if (!normalized) return [];
+
+  const catalogMatches = filterAndRankDestinations(catalogDestinations, rawQuery);
+  const nameCounts = new Map<string, number>();
+  for (const d of indiaDestinations) {
+    const k = d.name.trim().toLowerCase();
+    nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+  }
+
+  const tokens = normalized.split(' ').filter(Boolean);
+  const indiaScored: Array<{ dest: typeof indiaDestinations[number]; score: number }> = [];
+
+  for (const dest of indiaDestinations) {
+    const name = dest.name.toLowerCase();
+    const state = dest.state.toLowerCase();
+    const stateCode = dest.stateCode.toLowerCase();
+    const district = (dest.district || '').toLowerCase();
+    const cats = dest.category.join(' ').toLowerCase();
+    const ttypes = dest.tourismType.join(' ').toLowerCase();
+    const aliases = (dest.aliases || []).join(' ').toLowerCase();
+    const acts = (dest.popularActivities || []).join(' ').toLowerCase();
+
+    let total = 0;
+    let allMatched = true;
+    for (const token of tokens) {
+      const variants = [token];
+      if (token.endsWith('es') && token.length > 4) variants.push(token.slice(0, -2));
+      if (token.endsWith('s') && token.length > 3) variants.push(token.slice(0, -1));
+      let best = 0;
+      for (const t of variants) {
+        if (name === t) best = Math.max(best, 120);
+        else if (name.startsWith(t)) best = Math.max(best, 96);
+        else if (aliases.split(/\s+/).includes(t)) best = Math.max(best, 92);
+        else if (name.includes(t)) best = Math.max(best, 78);
+        else if (aliases.includes(t)) best = Math.max(best, 72);
+        else if (state === t || (t.length === 2 && stateCode === t)) best = Math.max(best, 68);
+        else if (state.startsWith(t)) best = Math.max(best, 60);
+        else if (state.includes(t)) best = Math.max(best, 52);
+        else if (district === t) best = Math.max(best, 56);
+        else if (district.includes(t)) best = Math.max(best, 45);
+        else if (cats.includes(t)) best = Math.max(best, 42);
+        else if (ttypes.includes(t)) best = Math.max(best, 36);
+        else if (acts.includes(t)) best = Math.max(best, 22);
+      }
+      if (best === 0) {
+        allMatched = false;
+        break;
+      }
+      total += best;
+    }
+
+    if (allMatched) {
+      if (name === normalized) total += 60;
+      else if (name.startsWith(normalized)) total += 30;
+      if (state === normalized) total += 40;
+      if (dest.isVerified) total += 5;
+      indiaScored.push({ dest, score: total });
+    }
+  }
+
+  indiaScored.sort((a, b) => b.score - a.score || a.dest.name.localeCompare(b.dest.name));
+
+  const seenIds = new Set<string>();
+  const results: UnifiedSearchResult[] = [];
+
+  for (const d of catalogMatches) {
+    if (seenIds.has(d.id)) continue;
+    seenIds.add(d.id);
+    results.push({
+      id: d.id,
+      name: d.name,
+      state: d.state,
+      country: d.country,
+      categoryLabel: d.primaryCategory,
+      badgeLabel: `Rank #${d.rank}`,
+      latitude: d.latitude,
+      longitude: d.longitude,
+      kind: 'catalog',
+      isDuplicateName: (nameCounts.get(d.name.trim().toLowerCase()) || 0) > 1,
+      isVerified: true,
+      catalogDest: d,
+    });
+  }
+
+  for (const entry of indiaScored) {
+    const d = entry.dest;
+    if (seenIds.has(d.id)) continue;
+    seenIds.add(d.id);
+    results.push({
+      id: d.id,
+      name: d.name,
+      state: d.state,
+      district: d.district,
+      country: 'India',
+      categoryLabel: d.category[0] || 'Tourism',
+      badgeLabel: d.stateCode,
+      latitude: d.latitude,
+      longitude: d.longitude,
+      kind: 'india',
+      isDuplicateName: (nameCounts.get(d.name.trim().toLowerCase()) || 0) > 1,
+      isVerified: d.isVerified,
+      indiaDest: d,
+    });
+    if (results.length >= limit) break;
+  }
+
+  return results.slice(0, limit);
+}

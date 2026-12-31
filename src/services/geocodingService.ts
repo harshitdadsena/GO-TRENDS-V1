@@ -1,6 +1,9 @@
 /**
  * Open-Meteo Geocoding Search Service
  * Docs: https://geocoding-api.open-meteo.com/v1/search
+ *
+ * Preserves full location qualifiers (e.g. "Springfield, Illinois, United States")
+ * so duplicate city names disambiguate accurately by administrative region and country.
  */
 
 export interface GeocodingResult {
@@ -21,18 +24,44 @@ export interface GeocodingSearchResponse {
   aborted?: boolean;
 }
 
+function rankQualifiedResults(results: GeocodingResult[], rawQuery: string): GeocodingResult[] {
+  const parts = rawQuery
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length <= 1) return results;
+
+  const cityPart = parts[0];
+  const qualifierParts = parts.slice(1);
+
+  return [...results].sort((a, b) => {
+    const score = (r: GeocodingResult) => {
+      let s = 0;
+      const name = r.name.toLowerCase();
+      const admin = (r.admin1 || '').toLowerCase();
+      const country = r.country.toLowerCase();
+      const code = (r.countryCode || '').toLowerCase();
+
+      if (name === cityPart) s += 100;
+      else if (name.startsWith(cityPart)) s += 60;
+      else if (name.includes(cityPart)) s += 30;
+
+      for (const q of qualifierParts) {
+        if (admin === q || country === q || code === q) s += 80;
+        else if (admin.includes(q) || country.includes(q)) s += 45;
+      }
+      return s;
+    };
+    return score(b) - score(a);
+  });
+}
+
 export async function searchDestinationsGeocodingDetailed(
   query: string,
   externalSignal?: AbortSignal
 ): Promise<GeocodingSearchResponse> {
   const cleaned = query.replace(/\s+/g, ' ').trim();
-  if (cleaned.length < 2 || cleaned.length > 100) {
-    return { results: [], error: null };
-  }
-
-  // Strip comma-separated suffix if user typed "City, Country" since Open-Meteo expects a place name
-  const placeName = cleaned.split(',')[0].trim();
-  if (placeName.length < 2) {
+  if (cleaned.length < 2 || cleaned.length > 120) {
     return { results: [], error: null };
   }
 
@@ -40,9 +69,10 @@ export async function searchDestinationsGeocodingDetailed(
     return { results: [], error: null, aborted: true };
   }
 
+  // Send the FULL query including state/region/country qualifiers to Open-Meteo
   const endpoint = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
-    placeName
-  )}&count=6&language=en&format=json`;
+    cleaned
+  )}&count=8&language=en&format=json`;
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 6000);
@@ -61,7 +91,7 @@ export async function searchDestinationsGeocodingDetailed(
     const json = await res.json();
     const rawResults = Array.isArray(json?.results) ? json.results : [];
 
-    const results: GeocodingResult[] = rawResults
+    const parsed: GeocodingResult[] = rawResults
       .filter(
         (r: any) =>
           r &&
@@ -81,7 +111,10 @@ export async function searchDestinationsGeocodingDetailed(
         timezone: typeof r.timezone === 'string' ? r.timezone : undefined,
       }));
 
-    return { results, error: null };
+    return {
+      results: rankQualifiedResults(parsed, cleaned),
+      error: null,
+    };
   } catch (error: any) {
     if (externalSignal?.aborted) {
       return { results: [], error: null, aborted: true };

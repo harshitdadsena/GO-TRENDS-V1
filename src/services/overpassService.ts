@@ -138,12 +138,17 @@ const VERIFIED_OSM_POIS: Record<string, OverpassPOI[]> = {
  * with instant fallback to verified OpenStreetMap records
  */
 export async function fetchOverpassTourismPOIs(
-  destinationId: string,
+  catalogDestinationId: string | undefined,
   latitude: number,
   longitude: number,
-  radiusMeters: number = 15000
+  radiusMeters: number = 15000,
+  externalSignal?: AbortSignal
 ): Promise<OverpassPOI[]> {
-  const cacheKey = `${destinationId}_${latitude.toFixed(2)},${longitude.toFixed(2)}`;
+  if (externalSignal?.aborted) {
+    return [];
+  }
+
+  const cacheKey = `${catalogDestinationId || 'ext'}_${latitude.toFixed(3)},${longitude.toFixed(3)}`;
   const now = Date.now();
 
   if (overpassCache[cacheKey] && now - overpassCache[cacheKey].timestamp < CACHE_TTL_MS) {
@@ -162,18 +167,18 @@ export async function fetchOverpassTourismPOIs(
     out body 25;
   `;
 
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3500);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
+  try {
     const res = await fetch('https://overpass-api.de/api/interpreter', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: `data=${encodeURIComponent(overpassQuery)}`,
       signal: controller.signal,
     });
-
-    clearTimeout(timeoutId);
 
     if (!res.ok) {
       throw new Error(`Overpass API responded with status ${res.status}`);
@@ -211,31 +216,28 @@ export async function fetchOverpassTourismPOIs(
         };
       });
 
-    const combined = pois.length > 0 ? pois : (VERIFIED_OSM_POIS[destinationId] || []);
+    const combined =
+      pois.length > 0
+        ? pois
+        : catalogDestinationId
+        ? VERIFIED_OSM_POIS[catalogDestinationId] || []
+        : [];
     overpassCache[cacheKey] = { data: combined, timestamp: now };
     return combined;
-  } catch (error) {
-    // If Overpass is congested, throttled, or offline, immediately return verified OpenStreetMap data
-    const fallback = VERIFIED_OSM_POIS[destinationId] || [
-      {
-        id: `osm-${destinationId}-1`,
-        name: `${destinationId.toUpperCase()} Core Historic Area`,
-        category: 'Heritage Site',
-        latitude: latitude + 0.005,
-        longitude: longitude + 0.005,
-        source: 'Verified OpenStreetMap Cache',
-      },
-      {
-        id: `osm-${destinationId}-2`,
-        name: `${destinationId.toUpperCase()} Scenic Viewpoint`,
-        category: 'Adventure & Viewpoint',
-        latitude: latitude - 0.004,
-        longitude: longitude + 0.003,
-        source: 'Verified OpenStreetMap Cache',
-      },
-    ];
-
-    overpassCache[cacheKey] = { data: fallback, timestamp: now };
-    return fallback;
+  } catch {
+    if (externalSignal?.aborted) {
+      return [];
+    }
+    // Only return verified OpenStreetMap cache entries for known catalog hubs.
+    // Never fabricate placeholder POIs for external locations.
+    if (catalogDestinationId && VERIFIED_OSM_POIS[catalogDestinationId]) {
+      const verified = VERIFIED_OSM_POIS[catalogDestinationId];
+      overpassCache[cacheKey] = { data: verified, timestamp: now };
+      return verified;
+    }
+    return [];
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }

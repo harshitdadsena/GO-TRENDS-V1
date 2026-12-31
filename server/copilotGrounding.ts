@@ -4,11 +4,29 @@ import {
   type DestinationEntity,
   type TourismSeason,
 } from '../src/services/destinationService.ts';
-import { TOURISM_EVENTS, type TourismEvent } from '../src/services/eventService.ts';
 import {
-  fetchSearchTrendsForDestination,
+  TOURISM_EVENTS,
+  filterEventsForActiveLocation,
+  type TourismEvent,
+} from '../src/services/eventService.ts';
+import {
+  fetchSearchTrendsForLocation,
   type SearchTrendsResult,
 } from './trendsProvider.ts';
+import { findIndiaDestinationMatch } from '../src/services/indiaDestinationService.ts';
+
+export interface ActiveLocationInput {
+  id?: string;
+  name: string;
+  admin1?: string;
+  district?: string;
+  country: string;
+  latitude: number;
+  longitude: number;
+  source: 'catalog' | 'geocoded';
+  catalogDestinationId?: string;
+  indiaDestinationId?: string;
+}
 
 export interface ChatHistoryTurn {
   role: 'user' | 'model';
@@ -144,6 +162,81 @@ function interpretWmoCode(code: number): string {
     case 99: return 'Thunderstorm';
     default: return `WMO Code ${code}`;
   }
+}
+
+function cleanTextField(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+/**
+ * Validates and normalizes an incoming activeLocation payload from the client.
+ * Rejects invalid coordinates or empty names; only preserves catalogDestinationId
+ * if it matches an actual entry in DESTINATION_CATALOG.
+ */
+export function validateActiveLocation(raw: unknown): ActiveLocationInput | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const name = cleanTextField(obj.name, 120);
+  const admin1 = cleanTextField(obj.admin1, 120) || undefined;
+  const country = cleanTextField(obj.country, 120);
+  const latitude = Number(obj.latitude);
+  const longitude = Number(obj.longitude);
+
+  if (!name) return null;
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) return null;
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) return null;
+
+  const rawCatalogId = cleanTextField(obj.catalogDestinationId, 64);
+  const validCatalogDest = rawCatalogId
+    ? DESTINATION_CATALOG.find((d) => d.id === rawCatalogId)
+    : undefined;
+  const district = cleanTextField(obj.district, 120) || undefined;
+  const indiaDestinationId = cleanTextField(obj.indiaDestinationId, 120) || undefined;
+
+  return {
+    id: cleanTextField(obj.id, 120) || validCatalogDest?.id || undefined,
+    name,
+    admin1,
+    district,
+    country,
+    latitude,
+    longitude,
+    source: validCatalogDest ? 'catalog' : 'geocoded',
+    catalogDestinationId: validCatalogDest?.id,
+    indiaDestinationId,
+  };
+}
+
+function formatLocationLabel(loc: { name: string; admin1?: string; country?: string }): string {
+  return [loc.name, loc.admin1, loc.country].filter((p) => Boolean(p && p.trim())).join(', ');
+}
+
+function computeOutdoorSuitabilityForExternal(
+  liveWeather: LiveWeatherSnapshot | null
+): { score: number | null; verdict: string; basis: string } {
+  if (!liveWeather) {
+    return {
+      score: null,
+      verdict: 'Unavailable',
+      basis: 'Live Open-Meteo weather unavailable.',
+    };
+  }
+  const { temperatureC: temperature, precipitationMm: precipitation, windSpeedKmh: windSpeed, cloudCoverPct: cloudCover } = liveWeather.current;
+  let tempScore = 60;
+  if (temperature >= 15 && temperature <= 25) tempScore = 96;
+  else if (temperature >= 10 && temperature < 15) tempScore = 84;
+  else if (temperature > 25 && temperature <= 30) tempScore = 82;
+  const precipScore = precipitation === 0 ? 98 : precipitation < 2 ? 72 : 35;
+  const windScore = windSpeed <= 25 ? 92 : 68;
+  const cloudScore = cloudCover <= 60 ? 92 : 78;
+  const score = Math.round(tempScore * 0.35 + precipScore * 0.35 + windScore * 0.15 + cloudScore * 0.15);
+  const verdict = score >= 90 ? 'Optimal' : score >= 75 ? 'Favorable' : score >= 60 ? 'Moderate' : 'Adverse';
+  return {
+    score,
+    verdict,
+    basis: `General outdoor rule-based index from ${liveWeather.isCached ? 'cached' : 'live'} Open-Meteo (${temperature}°C, ${precipitation}mm, ${windSpeed} km/h wind, ${cloudCover}% cloud). Modelled estimate, not a catalog category score.`,
+  };
 }
 
 export function normalizeSeason(value: unknown): TourismSeason {
@@ -344,7 +437,7 @@ function computeSeasonalModelSummary(destination: DestinationEntity) {
 }
 
 async function fetchLiveWeather(lat: number, lon: number): Promise<LiveWeatherSnapshot | null> {
-  const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
   const cached = weatherCache.get(key);
   if (cached && Date.now() - cached.ts < WEATHER_TTL_MS) {
     return { ...cached.data, isCached: true };
@@ -402,7 +495,7 @@ async function fetchLiveWeather(lat: number, lon: number): Promise<LiveWeatherSn
 }
 
 async function fetchHistoricalWeather(lat: number, lon: number): Promise<HistoricalWeatherSnapshot | null> {
-  const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
   const cached = histCache.get(key);
   if (cached && Date.now() - cached.ts < HIST_TTL_MS) {
     return { ...cached.data, isCached: true };
@@ -515,20 +608,58 @@ function extractUncatalogedPlaceCandidate(prompt: string): string | null {
 export async function buildTourismGrounding(params: {
   prompt: string;
   history: ChatHistoryTurn[];
+  activeLocation?: ActiveLocationInput | null;
   selectedDestinationId?: string;
   selectedSeason?: unknown;
 }): Promise<GroundingResult> {
-  const { prompt, history, selectedDestinationId, selectedSeason } = params;
+  const { prompt, history, activeLocation, selectedDestinationId, selectedSeason } = params;
   const retrievedAt = new Date().toISOString();
   const promptSeason = detectSeasonFromText(prompt);
   const season: TourismSeason = promptSeason || normalizeSeason(selectedSeason);
   const lowerPrompt = prompt.toLowerCase();
 
-  const promptMatches = matchCatalogDestinations(prompt);
+  // Determine the authoritative active dashboard location.
+  // NEVER default to DESTINATION_CATALOG[0] when an external activeLocation is supplied!
+  const authoritativeActive: ActiveLocationInput | null = activeLocation
+    ? activeLocation
+    : (() => {
+        const legacy = DESTINATION_CATALOG.find((d) => d.id === selectedDestinationId);
+        const chosen = legacy || DESTINATION_CATALOG[0];
+        return {
+          id: chosen.id,
+          name: chosen.name,
+          admin1: chosen.state,
+          country: chosen.country,
+          latitude: chosen.latitude,
+          longitude: chosen.longitude,
+          source: 'catalog' as const,
+          catalogDestinationId: chosen.id,
+        };
+      })();
+
+  const activeCatalogDest = authoritativeActive?.catalogDestinationId
+    ? DESTINATION_CATALOG.find((d) => d.id === authoritativeActive.catalogDestinationId) ?? null
+    : null;
+  const activeIndiaDest = authoritativeActive
+    ? findIndiaDestinationMatch({
+        indiaDestinationId: authoritativeActive.indiaDestinationId,
+        name: authoritativeActive.name,
+        admin1: authoritativeActive.admin1,
+        latitude: authoritativeActive.latitude,
+        longitude: authoritativeActive.longitude,
+      }) ?? null
+    : null;
+  const isExternalActive = Boolean(authoritativeActive && !activeCatalogDest);
+
+  const refersToSelected =
+    /\b(this destination|selected destination|current destination|this location|selected location|my location|this city|here|selected hub)\b/i.test(
+      lowerPrompt
+    );
+  const isCompareQuery = /\b(compare|vs\.?|versus|better than|difference between)\b/i.test(lowerPrompt);
+
+  const promptCatalogMatches = matchCatalogDestinations(prompt);
   const recentHistoryText = history.slice(-4).map((h) => h.text).join(' ');
-  const historyMatches = matchCatalogDestinations(recentHistoryText);
-  const selectedDest =
-    DESTINATION_CATALOG.find((d) => d.id === selectedDestinationId) || DESTINATION_CATALOG[0];
+  const historyCatalogMatches = matchCatalogDestinations(recentHistoryText);
 
   const isGlobalQuery =
     /\b(all|global|overall|top|rank|best|trending|festival|festivals|events?|calendar|compare all|portfolio|overview|which destination|where should)\b/i.test(
@@ -547,31 +678,71 @@ export async function buildTourismGrounding(params: {
       lowerPrompt
     );
 
-  const targetMap = new Map<string, DestinationEntity>();
-  for (const d of promptMatches) targetMap.set(d.id, d);
+  // Build focused catalog destinations list WITHOUT letting stale history override an external active location.
+  const targetCatalogMap = new Map<string, DestinationEntity>();
+  for (const d of promptCatalogMatches) {
+    targetCatalogMap.set(d.id, d);
+  }
 
-  if (targetMap.size === 0) {
-    if (historyMatches.length > 0 && !/\bthis destination|selected destination|current destination\b/i.test(lowerPrompt)) {
-      for (const d of historyMatches.slice(0, 2)) targetMap.set(d.id, d);
-    } else if (selectedDest) {
-      targetMap.set(selectedDest.id, selectedDest);
+  if (targetCatalogMap.size === 0) {
+    if (activeCatalogDest) {
+      // Catalog location is active; prefer it unless user clearly references another catalog destination in recent history without referring to selected
+      if (!refersToSelected && historyCatalogMatches.length > 0 && !isExternalActive) {
+        targetCatalogMap.set(activeCatalogDest.id, activeCatalogDest);
+        for (const d of historyCatalogMatches) {
+          if (!targetCatalogMap.has(d.id) && targetCatalogMap.size < 2) {
+            targetCatalogMap.set(d.id, d);
+          }
+        }
+      } else {
+        targetCatalogMap.set(activeCatalogDest.id, activeCatalogDest);
+      }
     }
-  } else if (
-    /\b(compare|vs\.?|versus|better than|difference between)\b/i.test(lowerPrompt) &&
-    targetMap.size === 1
-  ) {
-    for (const d of historyMatches) {
-      if (!targetMap.has(d.id) && targetMap.size < 3) targetMap.set(d.id, d);
-    }
-    if (targetMap.size === 1 && selectedDest && !targetMap.has(selectedDest.id)) {
-      targetMap.set(selectedDest.id, selectedDest);
+    // Note: if isExternalActive is true and user did NOT name a catalog destination in the prompt,
+    // leave targetCatalogMap empty so Kyoto or another catalog city is NEVER pulled in silently!
+  } else if (isCompareQuery && targetCatalogMap.size === 1 && activeCatalogDest) {
+    if (!targetCatalogMap.has(activeCatalogDest.id)) {
+      targetCatalogMap.set(activeCatalogDest.id, activeCatalogDest);
     }
   }
 
-  const targetDestinations = Array.from(targetMap.values()).slice(0, 3);
-  const uncatalogedCandidate = extractUncatalogedPlaceCandidate(prompt);
+  const targetDestinations = Array.from(targetCatalogMap.values()).slice(0, 3);
 
-  const [weatherResults, histResults, trendsResults, maybeGeo] = await Promise.all([
+  // Use prompt-based location extraction ONLY when user explicitly mentions a different place than the active location
+  const rawPromptPlaceCandidate = extractUncatalogedPlaceCandidate(prompt);
+  const promptPlaceCandidate =
+    rawPromptPlaceCandidate &&
+    authoritativeActive &&
+    rawPromptPlaceCandidate.toLowerCase() !== authoritativeActive.name.toLowerCase()
+      ? rawPromptPlaceCandidate
+      : null;
+
+  // Fetch data in parallel for active external location, focused catalog destinations, and optional other mentioned place
+  const [
+    externalActiveWeather,
+    externalActiveHist,
+    externalActiveTrends,
+    weatherResults,
+    histResults,
+    trendsResults,
+    otherMentionedGeo,
+  ] = await Promise.all([
+    isExternalActive && authoritativeActive
+      ? fetchLiveWeather(authoritativeActive.latitude, authoritativeActive.longitude)
+      : Promise.resolve(null),
+    isExternalActive && authoritativeActive
+      ? fetchHistoricalWeather(authoritativeActive.latitude, authoritativeActive.longitude)
+      : Promise.resolve(null),
+    isExternalActive && authoritativeActive
+      ? fetchSearchTrendsForLocation({
+          name: authoritativeActive.name,
+          admin1: authoritativeActive.admin1,
+          country: authoritativeActive.country,
+          latitude: authoritativeActive.latitude,
+          longitude: authoritativeActive.longitude,
+          timeframe: 'today 12-m',
+        })
+      : Promise.resolve(null),
     Promise.all(
       targetDestinations.map(async (d) => ({
         id: d.id,
@@ -587,17 +758,23 @@ export async function buildTourismGrounding(params: {
     Promise.all(
       targetDestinations.slice(0, 2).map(async (d) => ({
         id: d.id,
-        data: await fetchSearchTrendsForDestination(d.id, 'today 12-m'),
+        data: await fetchSearchTrendsForLocation({
+          name: d.name,
+          admin1: d.state,
+          country: d.country,
+          latitude: d.latitude,
+          longitude: d.longitude,
+          catalogDestinationId: d.id,
+          timeframe: 'today 12-m',
+        }),
       }))
     ),
-    uncatalogedCandidate ? geocodePlace(uncatalogedCandidate) : Promise.resolve(null),
+    promptPlaceCandidate ? geocodePlace(promptPlaceCandidate) : Promise.resolve(null),
   ]);
 
-  let externalLocation: GeocodedLocation | null = maybeGeo;
-  let externalWeather: LiveWeatherSnapshot | null = null;
-  if (maybeGeo) {
-    externalWeather = await fetchLiveWeather(maybeGeo.latitude, maybeGeo.longitude);
-  }
+  const otherMentionedWeather = otherMentionedGeo
+    ? await fetchLiveWeather(otherMentionedGeo.latitude, otherMentionedGeo.longitude)
+    : null;
 
   const weatherById = new Map<string, LiveWeatherSnapshot | null>();
   for (const r of weatherResults) weatherById.set(r.id, r.data);
@@ -606,34 +783,58 @@ export async function buildTourismGrounding(params: {
   const trendsById = new Map<string, SearchTrendsResult>();
   for (const r of trendsResults) trendsById.set(r.id, r.data);
 
-  const sources: GroundingSource[] = [
-    { label: 'GO TRENDS Catalog', type: 'catalog' },
-  ];
+  // Build provenance source badges honestly
+  const sources: GroundingSource[] = [];
 
-  const liveWeatherItems = [...weatherResults.map((r) => r.data), externalWeather].filter(
-    (x): x is LiveWeatherSnapshot => x !== null
-  );
-  if (liveWeatherItems.length > 0) {
-    const allCached = liveWeatherItems.every((w) => w.isCached);
+  if (targetDestinations.length > 0 || isGlobalQuery) {
+    sources.push({ label: 'GO TRENDS Catalog', type: 'catalog' });
+  } else if (activeIndiaDest) {
+    sources.push({
+      label: activeIndiaDest.isVerified
+        ? 'GO TRENDS India Registry (Verified)'
+        : 'India Discovery (Unverified)',
+      type: activeIndiaDest.isVerified ? 'catalog' : 'unavailable',
+    });
+  } else if (isExternalActive) {
+    sources.push({ label: 'Open-Meteo Geocoded Location', type: 'live' });
+  }
+
+  const allWeatherSnapshots = [
+    externalActiveWeather,
+    ...weatherResults.map((r) => r.data),
+    otherMentionedWeather,
+  ].filter((x): x is LiveWeatherSnapshot => x !== null);
+
+  if (allWeatherSnapshots.length > 0) {
+    const allCached = allWeatherSnapshots.every((w) => w.isCached);
     sources.push({
       label: allCached ? 'Open-Meteo (Cached)' : 'Open-Meteo (Live)',
       type: allCached ? 'cached' : 'live',
-      timestamp: liveWeatherItems[0].fetchedAt,
+      timestamp: allWeatherSnapshots[0].fetchedAt,
     });
   } else {
     sources.push({ label: 'Open-Meteo Unavailable', type: 'unavailable' });
   }
 
-  const histItems = histResults.map((r) => r.data).filter((x): x is HistoricalWeatherSnapshot => x !== null);
-  if (histItems.length > 0) {
+  const allHistSnapshots = [
+    externalActiveHist,
+    ...histResults.map((r) => r.data),
+  ].filter((x): x is HistoricalWeatherSnapshot => x !== null);
+
+  if (allHistSnapshots.length > 0) {
     sources.push({
       label: 'Open-Meteo Archive',
       type: 'historical',
-      timestamp: histItems[0].fetchedAt,
+      timestamp: allHistSnapshots[0].fetchedAt,
     });
   }
 
-  const liveTrendsItems = trendsResults.map((r) => r.data).filter((t) => t.isLiveData);
+  const allTrendsSnapshots = [
+    externalActiveTrends,
+    ...trendsResults.map((r) => r.data),
+  ].filter((x): x is SearchTrendsResult => x !== null);
+  const liveTrendsItems = allTrendsSnapshots.filter((t) => t.isLiveData);
+
   if (liveTrendsItems.length > 0) {
     const allCached = liveTrendsItems.every((t) => t.isCached);
     sources.push({
@@ -645,6 +846,12 @@ export async function buildTourismGrounding(params: {
     sources.push({ label: 'Live Google Trends Unavailable', type: 'unavailable' });
   }
 
+  if (isExternalActive) {
+    sources.push({ label: 'Catalog Demand Unavailable', type: 'unavailable' });
+  } else {
+    sources.push({ label: 'Illustrative Trend Model', type: 'model' });
+  }
+
   if (
     isEventQuery ||
     isGlobalQuery ||
@@ -653,90 +860,195 @@ export async function buildTourismGrounding(params: {
     sources.push({ label: 'Events Calendar (Catalog)', type: 'catalog' });
   }
 
-  sources.push({ label: 'Illustrative Trend Model', type: 'model' });
-
+  // Assemble grounding prompt text
   const lines: string[] = [];
   lines.push(`=== SESSION CONTEXT ===`);
   lines.push(`Retrieval Timestamp (UTC): ${retrievedAt}`);
-  lines.push(`Active Dashboard Destination: ${selectedDest.name}, ${selectedDest.state}, ${selectedDest.country} (id: ${selectedDest.id})`);
+  if (authoritativeActive) {
+    lines.push(
+      `Authoritative Active Dashboard Location: ${formatLocationLabel(authoritativeActive)} ` +
+        `(lat: ${authoritativeActive.latitude}, lon: ${authoritativeActive.longitude}, ` +
+        `source: ${authoritativeActive.source}` +
+        `${activeCatalogDest ? `, catalogDestinationId: ${activeCatalogDest.id}` : ', NOT in GO TRENDS catalog'})`
+    );
+  }
   lines.push(`Active Season Filter: ${season}`);
+  lines.push(
+    `CRITICAL LOCATION RULE: Always treat the Authoritative Active Dashboard Location above as the user's selected destination ("this location", "my selected destination", "here"). NEVER substitute Kyoto or any other catalog city when an external location is active.`
+  );
   lines.push(``);
   lines.push(`=== DATA CLASSIFICATION & PROVENANCE BOUNDARIES ===`);
-  lines.push(`1. OBSERVED DATA: Open-Meteo current observations & 7-day forecast when fetched; Google Trends (SerpApi) ONLY when marked LIVE below.`);
+  lines.push(`1. OBSERVED DATA: Open-Meteo current observations & 7-day forecast when fetched; Google Trends (SerpApi) ONLY when marked LIVE/CACHED below.`);
   lines.push(`2. HISTORICAL DATA: Open-Meteo Archive API (same 30-day window 1 year prior) when fetched; prior Google Trends timeline slice ONLY when marked LIVE below.`);
-  lines.push(`3. MODELLED ESTIMATES: Explainable Trend Score, Weather Suitability rule-based score, seasonal monthly demand index curve, illustrative ADR index, and catalog event surge multipliers. NONE of these are statistically validated arrival forecasts or actual hotel rates.`);
-  lines.push(`4. UNAVAILABLE DATA: Live Google Trends (unless SerpApi returned live data below), live tourist arrivals, live hotel occupancy/ADR feeds, live flight booking demand/prices, real-time footfall counters, visa/safety alerts, and GO TRENDS catalog data for cities outside the 12-destination catalog.`);
+  lines.push(`3. MODELLED ESTIMATES: Explainable Trend Score (catalog hubs only), Weather Suitability rule-based score, seasonal monthly demand index curve (catalog hubs only), illustrative ADR index (catalog hubs only), and catalog event surge multipliers.`);
+  lines.push(`4. UNAVAILABLE DATA: Live Google Trends (unless SerpApi returned live data below), live tourist arrivals, live hotel occupancy/ADR feeds, live flight booking demand/prices, real-time footfall counters, visa/safety alerts, and GO TRENDS catalog demand/rankings/events for locations outside the 12-destination catalog.`);
   lines.push(``);
 
-  lines.push(`=== FOCUSED DESTINATION DATA (${targetDestinations.length}) ===`);
-  for (const d of targetDestinations) {
-    const live = weatherById.get(d.id) ?? null;
-    const hist = histById.get(d.id) ?? null;
-    const trends = trendsById.get(d.id) ?? null;
-    const score = computeTrendBreakdown(d, season, live, trends);
-    const events: TourismEvent[] = TOURISM_EVENTS.filter((e) => e.destinationId === d.id);
-    const model = computeSeasonalModelSummary(d);
+  // Authoritative External Active Location Block
+  if (isExternalActive && authoritativeActive) {
+    const extLabel = formatLocationLabel(authoritativeActive);
+    const extSuitability = computeOutdoorSuitabilityForExternal(externalActiveWeather);
+    const extEvents = filterEventsForActiveLocation(TOURISM_EVENTS, authoritativeActive);
 
-    lines.push(`\n## ${d.name}, ${d.state}, ${d.country} (Catalog Rank #${d.rank})`);
-    lines.push(`- Category: ${d.primaryCategory} | Catalog Trending Flag: ${d.isTrending ? 'Yes' : 'No'} | Best Season: ${d.bestSeason}`);
-    lines.push(`- Coordinates: ${d.latitude}, ${d.longitude}`);
-    lines.push(`- Key Attractions (Catalog): ${d.nearbyAttractions.join(', ')}`);
-    lines.push(`- Catalog Seasonal Suitability Indices (0-100, static): Spring=${d.seasonalSuitability.Spring}, Summer=${d.seasonalSuitability.Summer}, Monsoon=${d.seasonalSuitability.Monsoon}, Autumn=${d.seasonalSuitability.Autumn}, Winter=${d.seasonalSuitability.Winter}`);
-    lines.push(`- [STATIC CATALOG BENCHMARK - NOT LIVE GOOGLE TRENDS]: Search Benchmark Index=${d.searchInterestIndex}/100, Catalog Growth Label=${d.searchGrowthYoY}, Catalog Historical Index=${d.historicalVisitorIndex}/100`);
-
-    if (trends?.isLiveData) {
-      lines.push(`- [OBSERVED/HISTORICAL GOOGLE TRENDS via ${trends.provider} | ${trends.isCached ? 'CACHED' : 'LIVE'} | retrieved ${trends.retrievedAt} | keyword "${trends.keyword}" | timeframe ${trends.timeframe}]: Latest normalized score=${trends.currentScore}/100, Earlier-period mean=${trends.historicalAverage}/100, Recent-vs-earlier delta=${trends.changePercent !== null ? `${trends.changePercent > 0 ? '+' : ''}${trends.changePercent}%` : 'N/A'}`);
-    } else {
-      lines.push(`- [LIVE GOOGLE TRENDS]: UNAVAILABLE (${trends?.reason || 'Not retrieved for this destination'}). Do NOT present catalog search benchmarks as live Google Trends.`);
+    if (activeIndiaDest) {
+      lines.push(`=== VERIFIED INDIA DESTINATION RECORD ===`);
+      lines.push(`- Name: ${activeIndiaDest.name}`);
+      lines.push(`- State / UT: ${activeIndiaDest.state} (${activeIndiaDest.stateCode})${activeIndiaDest.district ? ` | District: ${activeIndiaDest.district}` : ''}`);
+      lines.push(`- Coordinates: ${activeIndiaDest.latitude}, ${activeIndiaDest.longitude}`);
+      lines.push(`- Categories: ${activeIndiaDest.category.join(', ')}`);
+      lines.push(`- Tourism Types: ${activeIndiaDest.tourismType.join(', ')}`);
+      if (activeIndiaDest.bestSeason) lines.push(`- Best Season (Registry): ${activeIndiaDest.bestSeason}`);
+      if (activeIndiaDest.popularActivities?.length) {
+        lines.push(`- Popular Activities (Registry): ${activeIndiaDest.popularActivities.join(', ')}`);
+      }
+      lines.push(`- Description (Registry): ${activeIndiaDest.description}`);
+      lines.push(`- Verification Status: ${activeIndiaDest.isVerified ? 'VERIFIED' : 'UNVERIFIED'} | Data Source: ${activeIndiaDest.dataSource}`);
+      lines.push(`- NOTE: Static India registry metadata describes destination profile only. It does NOT provide live tourist arrivals, hotel occupancy, ADR, or Google Trends metrics unless marked LIVE below.`);
+      lines.push(``);
     }
 
-    if (live) {
-      lines.push(`- [OBSERVED WEATHER via Open-Meteo | ${live.isCached ? 'CACHED' : 'LIVE'} | observed ${live.current.observedAt} local time (${live.timezone || 'local'}) | fetched ${live.fetchedAt}]: ${live.current.temperatureC}°C (feels like ${live.current.apparentTemperatureC}°C), ${live.current.weatherCondition}, Humidity ${live.current.relativeHumidityPct}%, Precipitation ${live.current.precipitationMm}mm, Wind ${live.current.windSpeedKmh} km/h, Cloud Cover ${live.current.cloudCoverPct}%`);
-      lines.push(`- [FORECAST 7-DAY via Open-Meteo]: ${live.next7Days.map((day) => `${day.date}: ${day.tempMinC}–${day.tempMaxC}°C, ${day.condition}, rain ${day.precipitationSumMm}mm (${day.precipitationProbMaxPct}%), wind ${day.windSpeedMaxKmh}km/h`).join(' | ')}`);
+    lines.push(`=== ACTIVE EXTERNAL LOCATION DATA (NOT IN 12-HUB GLOBAL CATALOG) ===`);
+    lines.push(`\n## ${extLabel}`);
+    lines.push(`- Coordinates: ${authoritativeActive.latitude}, ${authoritativeActive.longitude}`);
+    lines.push(
+      `- GO TRENDS 12-Hub Catalog Status: NOT IN 12-HUB PORTFOLIO CATALOG. Portfolio rank, static search benchmark, historical visitor index, and illustrative ADR/demand curve are UNAVAILABLE. Do NOT borrow or imply metrics from any catalog destination.`
+    );
+
+    if (externalActiveWeather) {
+      lines.push(
+        `- [OBSERVED WEATHER via Open-Meteo | ${externalActiveWeather.isCached ? 'CACHED' : 'LIVE'} | observed ${externalActiveWeather.current.observedAt} local time (${externalActiveWeather.timezone || 'local'}) | fetched ${externalActiveWeather.fetchedAt}]: ` +
+          `${externalActiveWeather.current.temperatureC}°C (feels like ${externalActiveWeather.current.apparentTemperatureC}°C), ${externalActiveWeather.current.weatherCondition}, Humidity ${externalActiveWeather.current.relativeHumidityPct}%, Precipitation ${externalActiveWeather.current.precipitationMm}mm, Wind ${externalActiveWeather.current.windSpeedKmh} km/h, Cloud Cover ${externalActiveWeather.current.cloudCoverPct}%`
+      );
+      lines.push(
+        `- [FORECAST 7-DAY via Open-Meteo]: ${externalActiveWeather.next7Days
+          .map(
+            (day) =>
+              `${day.date}: ${day.tempMinC}–${day.tempMaxC}°C, ${day.condition}, rain ${day.precipitationSumMm}mm (${day.precipitationProbMaxPct}%), wind ${day.windSpeedMaxKmh}km/h`
+          )
+          .join(' | ')}`
+      );
     } else {
       lines.push(`- [OBSERVED WEATHER via Open-Meteo]: UNAVAILABLE (API failed or timed out).`);
     }
 
-    if (hist) {
-      lines.push(`- [HISTORICAL WEATHER via Open-Meteo Archive | ${hist.isCached ? 'CACHED' : 'RECORDED'} | ${hist.periodStart} to ${hist.periodEnd}, ${hist.daysSampled} days]: Avg Daily Max ${hist.avgDailyMaxTempC}°C, Avg Daily Min ${hist.avgDailyMinTempC}°C, Total Precipitation ${hist.totalPrecipitationMm}mm`);
+    if (externalActiveHist) {
+      lines.push(
+        `- [HISTORICAL WEATHER via Open-Meteo Archive | ${externalActiveHist.isCached ? 'CACHED' : 'RECORDED'} | ${externalActiveHist.periodStart} to ${externalActiveHist.periodEnd}, ${externalActiveHist.daysSampled} days]: ` +
+          `Avg Daily Max ${externalActiveHist.avgDailyMaxTempC}°C, Avg Daily Min ${externalActiveHist.avgDailyMinTempC}°C, Total Precipitation ${externalActiveHist.totalPrecipitationMm}mm`
+      );
     } else {
       lines.push(`- [HISTORICAL WEATHER via Open-Meteo Archive]: UNAVAILABLE.`);
     }
 
-    lines.push(`- [MODELLED] Explainable Trend Score (${season}): ${score.finalTrendScore}/100 | Basis: ${score.scoreBasisNote}`);
-    lines.push(`  Contributions: Search=${score.searchInterestContribution}, Weather=${score.weatherContribution !== null ? score.weatherContribution : 'UNAVAILABLE (renormalized)'}, Season=${score.seasonalContribution}, Historical=${score.historicalContribution}, Event=${score.eventContribution}`);
-    lines.push(`- [MODELLED] Weather Suitability Score: ${score.weatherSuitabilityScore !== null ? `${score.weatherSuitabilityScore}/100 (${score.weatherSuitabilityVerdict})` : 'UNAVAILABLE'} — ${score.weatherBasis}`);
+    lines.push(
+      `- [MODELLED] Outdoor Weather Suitability Score: ${
+        extSuitability.score !== null ? `${extSuitability.score}/100 (${extSuitability.verdict})` : 'UNAVAILABLE'
+      } — ${extSuitability.basis}`
+    );
 
-    if (events.length > 0) {
-      lines.push(`- [CATALOG EVENTS]: ${events.map((e) => `${e.name} (${e.startDate}–${e.endDate}, ${e.category}, modelled multiplier ${e.surgeMultiplier}x / +${Math.round((e.surgeMultiplier - 1) * 100)}%, catalog attendee estimate ${e.attendeeProjection}, status: ${e.status})`).join(' | ')}`);
+    if (externalActiveTrends?.isLiveData) {
+      lines.push(
+        `- [OBSERVED/HISTORICAL GOOGLE TRENDS via ${externalActiveTrends.provider} | ${externalActiveTrends.isCached ? 'CACHED' : 'LIVE'} | retrieved ${externalActiveTrends.retrievedAt} | keyword "${externalActiveTrends.keyword}" | timeframe ${externalActiveTrends.timeframe}]: ` +
+          `Latest normalized score=${externalActiveTrends.currentScore}/100, Earlier-period mean=${externalActiveTrends.historicalAverage}/100, Recent-vs-earlier delta=${
+            externalActiveTrends.changePercent !== null
+              ? `${externalActiveTrends.changePercent > 0 ? '+' : ''}${externalActiveTrends.changePercent}%`
+              : 'N/A'
+          }`
+      );
     } else {
-      lines.push(`- [CATALOG EVENTS]: None listed in the GO TRENDS event calendar for this destination.`);
+      lines.push(
+        `- [LIVE GOOGLE TRENDS]: UNAVAILABLE (${externalActiveTrends?.reason || 'Location-specific data currently unavailable.'})`
+      );
     }
 
-    if (isForecastQuery || !isWeatherQuery) {
-      lines.push(`- [ILLUSTRATIVE MODEL] Seasonal Curve: ${model.methodology}`);
-      lines.push(`  Peak month: ${model.peakMonth} (baseline idx ${model.peakBaselineIndex}, modelled demand idx ${model.peakModelledDemandIndex}, illustrative ADR idx ${model.peakIllustrativeAdrIndex}); Low month: ${model.lowMonth} (modelled demand idx ${model.lowModelledDemandIndex})`);
+    if (extEvents.events.length > 0) {
+      lines.push(
+        `- [CATALOG EVENTS (${extEvents.scope.toUpperCase()} MATCH ONLY)]: ${extEvents.events
+          .map(
+            (e) =>
+              `${e.name} in ${e.destinationName}, ${e.country} (${e.startDate}–${e.endDate}, ${e.category}, modelled multiplier ${e.surgeMultiplier}x, catalog attendee est. ${e.attendeeProjection})`
+          )
+          .join(' | ')}`
+      );
+    } else {
+      lines.push(`- [CATALOG EVENTS]: None listed in the GO TRENDS event calendar for ${extLabel}.`);
+    }
+    lines.push(``);
+  }
+
+  // Focused Catalog Destination Data (only when catalog active or explicitly requested/compared in prompt)
+  if (targetDestinations.length > 0) {
+    lines.push(`=== FOCUSED CATALOG DESTINATION DATA (${targetDestinations.length}) ===`);
+    for (const d of targetDestinations) {
+      const live = weatherById.get(d.id) ?? null;
+      const hist = histById.get(d.id) ?? null;
+      const trends = trendsById.get(d.id) ?? null;
+      const score = computeTrendBreakdown(d, season, live, trends);
+      const events: TourismEvent[] = TOURISM_EVENTS.filter((e) => e.destinationId === d.id);
+      const model = computeSeasonalModelSummary(d);
+
+      lines.push(`\n## ${d.name}, ${d.state}, ${d.country} (Catalog Rank #${d.rank})`);
+      lines.push(`- Category: ${d.primaryCategory} | Catalog Trending Flag: ${d.isTrending ? 'Yes' : 'No'} | Best Season: ${d.bestSeason}`);
+      lines.push(`- Coordinates: ${d.latitude}, ${d.longitude}`);
+      lines.push(`- Key Attractions (Catalog): ${d.nearbyAttractions.join(', ')}`);
+      lines.push(`- Catalog Seasonal Suitability Indices (0-100, static): Spring=${d.seasonalSuitability.Spring}, Summer=${d.seasonalSuitability.Summer}, Monsoon=${d.seasonalSuitability.Monsoon}, Autumn=${d.seasonalSuitability.Autumn}, Winter=${d.seasonalSuitability.Winter}`);
+      lines.push(`- [STATIC CATALOG BENCHMARK - NOT LIVE GOOGLE TRENDS]: Search Benchmark Index=${d.searchInterestIndex}/100, Catalog Growth Label=${d.searchGrowthYoY}, Catalog Historical Index=${d.historicalVisitorIndex}/100`);
+
+      if (trends?.isLiveData) {
+        lines.push(`- [OBSERVED/HISTORICAL GOOGLE TRENDS via ${trends.provider} | ${trends.isCached ? 'CACHED' : 'LIVE'} | retrieved ${trends.retrievedAt} | keyword "${trends.keyword}" | timeframe ${trends.timeframe}]: Latest normalized score=${trends.currentScore}/100, Earlier-period mean=${trends.historicalAverage}/100, Recent-vs-earlier delta=${trends.changePercent !== null ? `${trends.changePercent > 0 ? '+' : ''}${trends.changePercent}%` : 'N/A'}`);
+      } else {
+        lines.push(`- [LIVE GOOGLE TRENDS]: UNAVAILABLE (${trends?.reason || 'Not retrieved for this destination'}). Do NOT present catalog search benchmarks as live Google Trends.`);
+      }
+
+      if (live) {
+        lines.push(`- [OBSERVED WEATHER via Open-Meteo | ${live.isCached ? 'CACHED' : 'LIVE'} | observed ${live.current.observedAt} local time (${live.timezone || 'local'}) | fetched ${live.fetchedAt}]: ${live.current.temperatureC}°C (feels like ${live.current.apparentTemperatureC}°C), ${live.current.weatherCondition}, Humidity ${live.current.relativeHumidityPct}%, Precipitation ${live.current.precipitationMm}mm, Wind ${live.current.windSpeedKmh} km/h, Cloud Cover ${live.current.cloudCoverPct}%`);
+        lines.push(`- [FORECAST 7-DAY via Open-Meteo]: ${live.next7Days.map((day) => `${day.date}: ${day.tempMinC}–${day.tempMaxC}°C, ${day.condition}, rain ${day.precipitationSumMm}mm (${day.precipitationProbMaxPct}%), wind ${day.windSpeedMaxKmh}km/h`).join(' | ')}`);
+      } else {
+        lines.push(`- [OBSERVED WEATHER via Open-Meteo]: UNAVAILABLE (API failed or timed out).`);
+      }
+
+      if (hist) {
+        lines.push(`- [HISTORICAL WEATHER via Open-Meteo Archive | ${hist.isCached ? 'CACHED' : 'RECORDED'} | ${hist.periodStart} to ${hist.periodEnd}, ${hist.daysSampled} days]: Avg Daily Max ${hist.avgDailyMaxTempC}°C, Avg Daily Min ${hist.avgDailyMinTempC}°C, Total Precipitation ${hist.totalPrecipitationMm}mm`);
+      } else {
+        lines.push(`- [HISTORICAL WEATHER via Open-Meteo Archive]: UNAVAILABLE.`);
+      }
+
+      lines.push(`- [MODELLED] Explainable Trend Score (${season}): ${score.finalTrendScore}/100 | Basis: ${score.scoreBasisNote}`);
+      lines.push(`  Contributions: Search=${score.searchInterestContribution}, Weather=${score.weatherContribution !== null ? score.weatherContribution : 'UNAVAILABLE (renormalized)'}, Season=${score.seasonalContribution}, Historical=${score.historicalContribution}, Event=${score.eventContribution}`);
+      lines.push(`- [MODELLED] Weather Suitability Score: ${score.weatherSuitabilityScore !== null ? `${score.weatherSuitabilityScore}/100 (${score.weatherSuitabilityVerdict})` : 'UNAVAILABLE'} — ${score.weatherBasis}`);
+
+      if (events.length > 0) {
+        lines.push(`- [CATALOG EVENTS]: ${events.map((e) => `${e.name} (${e.startDate}–${e.endDate}, ${e.category}, modelled multiplier ${e.surgeMultiplier}x / +${Math.round((e.surgeMultiplier - 1) * 100)}%, catalog attendee estimate ${e.attendeeProjection}, status: ${e.status})`).join(' | ')}`);
+      } else {
+        lines.push(`- [CATALOG EVENTS]: None listed in the GO TRENDS event calendar for this destination.`);
+      }
+
+      if (isForecastQuery || !isWeatherQuery) {
+        lines.push(`- [ILLUSTRATIVE MODEL] Seasonal Curve: ${model.methodology}`);
+        lines.push(`  Peak month: ${model.peakMonth} (baseline idx ${model.peakBaselineIndex}, modelled demand idx ${model.peakModelledDemandIndex}, illustrative ADR idx ${model.peakIllustrativeAdrIndex}); Low month: ${model.lowMonth} (modelled demand idx ${model.lowModelledDemandIndex})`);
+      }
     }
   }
 
-  if (uncatalogedCandidate) {
+  // Optional separate location explicitly mentioned in the prompt (e.g. "Compare with Tokyo")
+  if (promptPlaceCandidate) {
     lines.push(``);
-    lines.push(`=== EXTERNAL / UNCATALOGED LOCATION CHECK ===`);
-    if (externalLocation) {
-      lines.push(`Resolved via Open-Meteo Geocoding: ${externalLocation.name}${externalLocation.admin1 ? `, ${externalLocation.admin1}` : ''}, ${externalLocation.country} (${externalLocation.latitude}, ${externalLocation.longitude})`);
+    lines.push(`=== ADDITIONAL LOCATION MENTIONED IN PROMPT ===`);
+    if (otherMentionedGeo) {
+      lines.push(`Resolved via Open-Meteo Geocoding: ${otherMentionedGeo.name}${otherMentionedGeo.admin1 ? `, ${otherMentionedGeo.admin1}` : ''}, ${otherMentionedGeo.country} (${otherMentionedGeo.latitude}, ${otherMentionedGeo.longitude})`);
       lines.push(`GO TRENDS Catalog Status: NOT in the 12-destination catalog. Demand scores, search benchmarks, rankings, and events are UNAVAILABLE.`);
-      if (externalWeather) {
-        lines.push(`[OBSERVED WEATHER via Open-Meteo | ${externalWeather.isCached ? 'CACHED' : 'LIVE'} | observed ${externalWeather.current.observedAt} local time (${externalWeather.timezone || 'local'})]: ${externalWeather.current.temperatureC}°C (feels like ${externalWeather.current.apparentTemperatureC}°C), ${externalWeather.current.weatherCondition}, Humidity ${externalWeather.current.relativeHumidityPct}%, Precip ${externalWeather.current.precipitationMm}mm, Wind ${externalWeather.current.windSpeedKmh} km/h`);
-        lines.push(`[FORECAST 7-DAY via Open-Meteo]: ${externalWeather.next7Days.map((d) => `${d.date}: ${d.tempMinC}–${d.tempMaxC}°C ${d.condition} (${d.precipitationProbMaxPct}% rain)`).join(' | ')}`);
+      if (otherMentionedWeather) {
+        lines.push(`[OBSERVED WEATHER via Open-Meteo | ${otherMentionedWeather.isCached ? 'CACHED' : 'LIVE'} | observed ${otherMentionedWeather.current.observedAt} local time (${otherMentionedWeather.timezone || 'local'})]: ${otherMentionedWeather.current.temperatureC}°C (feels like ${otherMentionedWeather.current.apparentTemperatureC}°C), ${otherMentionedWeather.current.weatherCondition}, Humidity ${otherMentionedWeather.current.relativeHumidityPct}%, Precip ${otherMentionedWeather.current.precipitationMm}mm, Wind ${otherMentionedWeather.current.windSpeedKmh} km/h`);
+        lines.push(`[FORECAST 7-DAY via Open-Meteo]: ${otherMentionedWeather.next7Days.map((d) => `${d.date}: ${d.tempMinC}–${d.tempMaxC}°C ${d.condition} (${d.precipitationProbMaxPct}% rain)`).join(' | ')}`);
       } else {
         lines.push(`[OBSERVED WEATHER via Open-Meteo]: UNAVAILABLE.`);
       }
     } else {
-      lines.push(`Location "${uncatalogedCandidate}" could not be resolved in the GO TRENDS catalog or Open-Meteo Geocoding.`);
+      lines.push(`Location "${promptPlaceCandidate}" could not be resolved in the GO TRENDS catalog or Open-Meteo Geocoding.`);
     }
   }
 
-  if (isGlobalQuery || targetDestinations.length === 0 || isEventQuery) {
+  if (isGlobalQuery || (!isExternalActive && targetDestinations.length === 0) || isEventQuery) {
     lines.push(``);
     lines.push(`=== FULL GO TRENDS CATALOG (12 STATIC ENTRIES - NOT LIVE GOOGLE TRENDS) ===`);
     for (const d of DESTINATION_CATALOG) {
@@ -753,10 +1065,15 @@ export async function buildTourismGrounding(params: {
     }
   }
 
+  const groundedDestinations = [
+    ...(isExternalActive && authoritativeActive ? [formatLocationLabel(authoritativeActive)] : []),
+    ...targetDestinations.map((d) => d.name),
+  ];
+
   return {
     contextText: lines.join('\n'),
     sources,
-    groundedDestinations: targetDestinations.map((d) => d.name),
+    groundedDestinations,
     season,
     retrievedAt,
   };
